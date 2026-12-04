@@ -11,6 +11,7 @@ nn = pytest.importorskip("mlx.nn")
 from omlx.cache.paged_ssd_cache import numerics_revision_for_model  # noqa: E402
 from omlx.lora_adapters import (  # noqa: E402
     AdapterError,
+    InklingLoRASegment,
     LoRALinear,
     _encode,
     _merge_kind,
@@ -294,6 +295,50 @@ def test_merge_wraps_formats_it_cannot_encode(tmp_path, caplog):
     assert "no encoder for mode affine with 3 bits" in caplog.text
 
 
+def test_merge_wraps_projections_with_an_output_scale(tmp_path, caplog):
+    # ModelOpt Qwen3.8 layers scale x @ W.T per output channel, so a change to
+    # W alone would not give the adapter's update.
+    from omlx.patches.qwen38_modelopt_mixed import ScaledQuantizedLinear
+
+    model = _Model()
+    down = ScaledQuantizedLinear.from_linear(
+        nn.Linear(HIDDEN, DIMS, bias=False), "scaled_mxfp8_channel"
+    )
+    weight = mx.random.normal((DIMS, HIDDEN)) * 0.05
+    down.weight, down.scales = mx.quantize(
+        weight, group_size=32, bits=8, mode="mxfp8"
+    )[:2]
+    down.global_scale = mx.full((DIMS,), 0.01)
+    model.layers[0].mlp.down_proj = down
+    path = _write(tmp_path / "a", "peft", _factors())
+
+    with caplog.at_level(logging.INFO, logger="omlx.lora_adapters"):
+        assert apply_adapter(model, path, merge=True) == 2
+    assert type(model.layers[1].self_attn.q_proj) is nn.Linear
+    assert isinstance(model.layers[0].mlp.down_proj, LoRALinear)
+    assert "ScaledQuantizedLinear is not a plain projection" in caplog.text
+
+
+def test_merge_wraps_projections_the_qwen35_path_repacks(tmp_path, monkeypatch, caplog):
+    # Repacking replaces the module, and with it the merged SSD cache signature.
+    from omlx.patches import qwen35_packed_linear
+
+    model = _Model()
+    monkeypatch.setattr(qwen35_packed_linear, "enabled", lambda m: m is model)
+    monkeypatch.setattr(
+        qwen35_packed_linear, "eligible", lambda m: type(m) is nn.QuantizedLinear
+    )
+    path = _write(tmp_path / "a", "peft", _factors())
+
+    with caplog.at_level(logging.INFO, logger="omlx.lora_adapters"):
+        assert apply_adapter(model, path, merge=True) == 2
+    assert type(model.layers[1].self_attn.q_proj) is nn.Linear
+    assert isinstance(model.layers[0].mlp.down_proj, LoRALinear)
+    assert "the Qwen3.5 4-bit path repacks it" in caplog.text
+    revision = numerics_revision_for_model(model)
+    assert "-merged" in revision and revision.count("lora-") == 2
+
+
 _INKLING_ARGS = TextArgs(
     hidden_size=32,
     num_attention_heads=2,
@@ -416,3 +461,41 @@ def test_refused_inkling_adapter_leaves_the_model_unchanged(tmp_path):
     assert numerics_revision_for_model(model) is None
     for got, want in zip(_project(attn, x), before, strict=True):
         assert mx.array_equal(got, want)
+
+
+def test_inkling_merge_keeps_sidecars_separate(tmp_path, caplog):
+    mx.random.seed(2)
+    shapes = {"q_proj": (32, 64), "k_proj": (32, 32), "v_proj": (32, 32)}
+    shapes["o_proj"] = (64, 32)
+    factors = {
+        _inkling_key(layer, segment): (
+            mx.random.normal((RANK, in_dims)) * 0.1,
+            mx.random.normal((out_dims, RANK)) * 0.1,
+        )
+        for layer in (0, 1)
+        for segment, (in_dims, out_dims) in shapes.items()
+    }
+    path = _write(tmp_path / "a", "peft", factors)
+    merged, wrapped = _InklingModel(), _InklingModel()
+    wrapped.update(merged.parameters())
+
+    with caplog.at_level(logging.INFO, logger="omlx.lora_adapters"):
+        assert apply_adapter(merged, path, merge=True) == 8
+    assert apply_adapter(wrapped, path) == 8
+    assert "merged 2 of 2" in caplog.text
+    assert "6 attention sidecars kept separate" in caplog.text
+    assert numerics_revision_for_model(merged).endswith("-merged")
+    xq, xk, xv = (mx.random.normal((1, 3, 32)) for _ in range(3))
+    heads = mx.random.normal((1, 3, 64))
+    for layer in (0, 1):
+        attn = merged.layers[layer].attn
+        assert type(attn.o_proj) is nn.Linear
+        for segment in ("q_proj", "k_proj", "v_proj"):
+            assert isinstance(getattr(attn, "lora_" + segment), InklingLoRASegment)
+        got = _project(attn, xq, xk, xv)
+        want = _project(wrapped.layers[layer].attn, xq, xk, xv)
+        for g, w in zip(got, want, strict=True):
+            assert mx.allclose(g, w, atol=1e-4)
+        assert mx.allclose(
+            attn.o_proj(heads), wrapped.layers[layer].attn.o_proj(heads), atol=1e-3
+        )

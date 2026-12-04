@@ -10,7 +10,9 @@ type then stay on, so decoding runs at the base model's speed; the price is that
 the update is rounded to the weight format. That suits an edit that is large
 next to one quantization step (an abliteration or refusal-direction LoRA); a
 fine-tune's small updates can mostly round away, so those are better left
-wrapped. Formats without an encoder here stay wrapped, and the log says why.
+wrapped. Only plain projections (Linear, QuantizedLinear and DeepSeek V4.1's
+QuantizedProjection, whose output is x @ W.T) in formats with an encoder here are
+merged; other targets stay wrapped, and the log says why.
 
 Two on-disk formats are read:
 - Hugging Face PEFT: adapter_config.json (peft_type LORA) + adapter_model.safetensors
@@ -439,6 +441,12 @@ def _target(layer: nn.Module, name: str) -> nn.Module:
 def _merge_kind(base: nn.Module) -> tuple[str | None, str | None]:
     """How base stores its weight for a merge ("plain", "mxfp8" or "affine"), or
     (None, why the target stays wrapped)."""
+    # A module that does more than x @ W.T (a per-channel output scale, a
+    # rotation) would not get the adapter's update from a change to W alone.
+    if type(base) not in (nn.Linear, nn.QuantizedLinear) and (
+        type(base).__name__ != "QuantizedProjection"
+    ):
+        return None, f"{type(base).__name__} is not a plain projection"
     weight = getattr(base, "weight", None)
     if not isinstance(weight, mx.array) or weight.ndim != 2:
         return None, "weight is not a 2-D array"
@@ -613,9 +621,18 @@ def apply_adapter(model: nn.Module, path: str | Path, merge: bool = False) -> in
         object.__setattr__(attn, "_omlx_lora_signature", signature)
     merged = clipped = 0
     kept: dict[str, int] = {}
+    repacked = False
+    if merge:
+        from .patches import qwen35_packed_linear
+
+        repacked = qwen35_packed_linear.enabled(model)
     for layer, name, base, a, b in plan:
         if merge:
             kind, reason = _merge_kind(base)
+            # The Qwen3.5 4-bit path replaces these modules after load, which
+            # would drop the merged signature the SSD cache reads.
+            if kind is not None and repacked and qwen35_packed_linear.eligible(base):
+                kind, reason = None, "the Qwen3.5 4-bit path repacks it"
             if kind is not None:
                 clipped += _merge_into(base, a, b, kind)
                 # Plain attribute: read by the SSD cache numerics revision, which
