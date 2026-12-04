@@ -12,7 +12,8 @@ next to one quantization step (an abliteration or refusal-direction LoRA); a
 fine-tune's small updates can mostly round away, so those are better left
 wrapped. Only plain projections (Linear, QuantizedLinear and DeepSeek V4.1's
 QuantizedProjection, whose output is x @ W.T) in formats with an encoder here are
-merged; other targets stay wrapped, and the log says why.
+merged, and none the engine replaces after load; other targets stay wrapped, and
+the log says why.
 
 Two on-disk formats are read:
 - Hugging Face PEFT: adapter_config.json (peft_type LORA) + adapter_model.safetensors
@@ -31,6 +32,7 @@ import logging
 import math
 import re
 import struct
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -531,13 +533,20 @@ def fingerprint(path: str | Path) -> str:
     return digest.hexdigest()
 
 
-def apply_adapter(model: nn.Module, path: str | Path, merge: bool = False) -> int:
+def apply_adapter(
+    model: nn.Module,
+    path: str | Path,
+    merge: bool = False,
+    replaced_after_load: Callable[[nn.Module], bool] | None = None,
+) -> int:
     """Apply the adapter to the projections it targets; return how many.
 
     Each target is wrapped, or with merge folded into its own weights when its
-    format has an encoder (see the module docstring). Every target is checked
-    before any module is changed, so a refused adapter leaves the model
-    unchanged.
+    format has an encoder (see the module docstring). replaced_after_load names
+    the modules the caller swaps for new ones after this returns; they stay
+    wrapped, since a merged module's SSD cache signature would go with it. Every
+    target is checked before any module is changed, so a refused adapter leaves
+    the model unchanged.
     """
     path = Path(path).expanduser()
     if not path.is_dir():
@@ -621,18 +630,11 @@ def apply_adapter(model: nn.Module, path: str | Path, merge: bool = False) -> in
         object.__setattr__(attn, "_omlx_lora_signature", signature)
     merged = clipped = 0
     kept: dict[str, int] = {}
-    repacked = False
-    if merge:
-        from .patches import qwen35_packed_linear
-
-        repacked = qwen35_packed_linear.enabled(model)
     for layer, name, base, a, b in plan:
         if merge:
             kind, reason = _merge_kind(base)
-            # The Qwen3.5 4-bit path replaces these modules after load, which
-            # would drop the merged signature the SSD cache reads.
-            if kind is not None and repacked and qwen35_packed_linear.eligible(base):
-                kind, reason = None, "the Qwen3.5 4-bit path repacks it"
+            if kind is not None and replaced_after_load and replaced_after_load(base):
+                kind, reason = None, "the engine replaces it after load"
             if kind is not None:
                 clipped += _merge_into(base, a, b, kind)
                 # Plain attribute: read by the SSD cache numerics revision, which

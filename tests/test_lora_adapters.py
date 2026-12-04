@@ -319,24 +319,58 @@ def test_merge_wraps_projections_with_an_output_scale(tmp_path, caplog):
     assert "ScaledQuantizedLinear is not a plain projection" in caplog.text
 
 
-def test_merge_wraps_projections_the_qwen35_path_repacks(tmp_path, monkeypatch, caplog):
-    # Repacking replaces the module, and with it the merged SSD cache signature.
-    from omlx.patches import qwen35_packed_linear
+def test_merge_wraps_projections_replaced_after_load(tmp_path, caplog):
+    # The VLM engine's Qwen3.5 4-bit repack swaps such modules for new ones,
+    # which would take the merged SSD cache signature with them.
+    path = _write(tmp_path / "a", "peft", _factors())
+    model = _Model()
+
+    with caplog.at_level(logging.INFO, logger="omlx.lora_adapters"):
+        assert (
+            apply_adapter(model, path, True, lambda m: type(m) is nn.QuantizedLinear)
+            == 2
+        )
+    assert type(model.layers[1].self_attn.q_proj) is nn.Linear
+    assert isinstance(model.layers[0].mlp.down_proj, LoRALinear)
+    assert "the engine replaces it after load" in caplog.text
+    revision = numerics_revision_for_model(model)
+    assert "-merged" in revision and revision.count("lora-") == 2
+
+    # Engines that replace nothing pass no predicate, and the target merges.
+    plain = _Model()
+    assert apply_adapter(plain, path, merge=True) == 2
+    assert type(plain.layers[0].mlp.down_proj) is nn.QuantizedLinear
+
+
+def test_merge_folds_into_deepseek_quantized_projections(tmp_path):
+    from omlx.patches.deepseek_v41.quantization import QuantizedProjection
 
     model = _Model()
-    monkeypatch.setattr(qwen35_packed_linear, "enabled", lambda m: m is model)
-    monkeypatch.setattr(
-        qwen35_packed_linear, "eligible", lambda m: type(m) is nn.QuantizedLinear
-    )
+    weight = mx.random.normal((DIMS, HIDDEN)) * 0.05
+    codes, scales = mx.quantize(weight, group_size=32, bits=8, mode="mxfp8")[:2]
+    model.layers[0].mlp.down_proj = QuantizedProjection(codes, scales, 8, "mxfp8")
+    path = _write(tmp_path / "a", "peft", _factors())
+
+    assert apply_adapter(model, path, merge=True) == 2
+    down = model.layers[0].mlp.down_proj
+    assert type(down) is QuantizedProjection
+    assert not mx.array_equal(down.weight, codes).item()
+    assert mx.array_equal(down.scales, scales).item()
+    assert numerics_revision_for_model(model).endswith("-merged")
+
+
+def test_merge_wraps_subclasses_of_plain_projections(tmp_path, caplog):
+    class _PrefillLinear(nn.QuantizedLinear):
+        pass
+
+    model = _Model()
+    model.layers[0].mlp.down_proj = _PrefillLinear(HIDDEN, DIMS, bias=False)
     path = _write(tmp_path / "a", "peft", _factors())
 
     with caplog.at_level(logging.INFO, logger="omlx.lora_adapters"):
         assert apply_adapter(model, path, merge=True) == 2
-    assert type(model.layers[1].self_attn.q_proj) is nn.Linear
     assert isinstance(model.layers[0].mlp.down_proj, LoRALinear)
-    assert "the Qwen3.5 4-bit path repacks it" in caplog.text
-    revision = numerics_revision_for_model(model)
-    assert "-merged" in revision and revision.count("lora-") == 2
+    assert "_PrefillLinear is not a plain projection" in caplog.text
 
 
 _INKLING_ARGS = TextArgs(

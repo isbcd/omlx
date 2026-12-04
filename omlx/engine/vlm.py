@@ -2346,8 +2346,20 @@ class VLMBatchedEngine(BaseEngine):
         lora_path = getattr(self._model_settings, "lora_adapter", None)
         if lora_path:
             merge = bool(getattr(self._model_settings, "lora_merge", False))
+            # The Qwen3.5 4-bit repack below swaps these projections for new
+            # modules, so a merge there would lose its SSD cache signature.
+            replaced = (
+                qwen35_packed_linear.eligible
+                if merge and qwen35_packed_linear.enabled(self._vlm_model)
+                else None
+            )
             wrapped = await loop.run_in_executor(
-                get_mlx_executor(), apply_adapter, self._vlm_model, lora_path, merge
+                get_mlx_executor(),
+                apply_adapter,
+                self._vlm_model,
+                lora_path,
+                merge,
+                replaced,
             )
             logger.info("LoRA adapter %s: %d projections", lora_path, wrapped)
 
