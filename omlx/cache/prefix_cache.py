@@ -143,6 +143,10 @@ _RESTORE_BOUND_MIN_TOKENS = 65536
 # loaded, before the layers are built.
 RESTORE_BLOCKS_LOADED = object()
 
+# Yielded by BlockAwarePrefixCache.reconstruct_cache_steps after each layer a
+# bounded restore builds and materializes.
+RESTORE_LAYER_DONE = object()
+
 # Depth bound for collecting a rebuilt cache object's arrays (CacheList ->
 # SizedArraysCache -> ArraysCache -> list -> array is four levels).
 _RESTORED_ARRAYS_MAX_DEPTH = 8
@@ -3368,10 +3372,12 @@ class BlockAwarePrefixCache(CacheManager):
         """
         Reconstruct cache objects from paged SSD-stored block data.
 
-        A generator: it yields None after each loaded block and
-        RESTORE_BLOCKS_LOADED once all blocks are loaded, before the layers are
-        built, so the caller can spread the block loading over several
-        scheduler steps. Its return value is the result described below.
+        A generator: it yields None after each loaded block,
+        RESTORE_BLOCKS_LOADED once all blocks are loaded, and, for a bounded
+        restore (see _RESTORE_BOUND_MIN_TOKENS), RESTORE_LAYER_DONE after each
+        layer it builds, so the caller can spread the loading and the build
+        over several scheduler steps. Its return value is the result described
+        below.
 
         This method supports multiple cache types (KVCache, RotatingKVCache,
         ArraysCache) and uses stored type information for proper reconstruction.
@@ -3967,6 +3973,7 @@ class BlockAwarePrefixCache(CacheManager):
                             reconstructed_caches[-1],
                             flush_bytes,
                         )
+                        yield RESTORE_LAYER_DONE
                 # Determine cache type for this layer
                 cache_type_name = "KVCache"
                 if layer_cache_types and layer_idx < len(layer_cache_types):
@@ -4951,6 +4958,7 @@ class BlockAwarePrefixCache(CacheManager):
                     reconstructed_caches[-1],
                     flush_bytes,
                 )
+                yield RESTORE_LAYER_DONE
 
             if not reconstructed_caches:
                 return None

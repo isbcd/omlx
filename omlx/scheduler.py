@@ -60,6 +60,7 @@ from .cache.pooling_delta import compact_pooling_cache_snapshot
 from .cache.prefix_cache import (
     _RESTORE_POOL_FLUSH_BYTES,
     RESTORE_BLOCKS_LOADED,
+    RESTORE_LAYER_DONE,
     BlockAwarePrefixCache,
     cachelist_pm_member_plan,
 )
@@ -731,8 +732,9 @@ class _SsdPrefetch:
 @dataclass
 class _ChunkedRestore:
     steps: Generator[Any, None, None]
-    loaded: bool = False
+    ready: bool = False
     blocks: int = 0
+    layers: int = 0
     slices: int = 0
     deferrals: int = 0
     started_s: float = field(default_factory=time.monotonic)
@@ -741,6 +743,10 @@ class _ChunkedRestore:
 # Yielded by Scheduler._prefix_cache_restore_steps after the lookup, before a
 # chunked restore loads its first block.
 _RESTORE_STARTING = object()
+
+# Yielded by Scheduler._prefix_cache_restore_steps once a chunked restore has
+# built its layers, before the request's cache fields are set.
+_RESTORE_READY = object()
 
 
 # ---------------------------------------------------------------------------
@@ -2928,6 +2934,7 @@ class Scheduler:
         self._prefix_cache_prepared: set[str] = set()
         self._chunked_restores: dict[str, _ChunkedRestore] = {}
         self._restore_block_budget = self._RESTORE_BLOCKS_PER_STEP
+        self._restore_step_seconds = 0.0
 
         # Mapping between our request IDs and BatchGenerator UIDs
         self.request_id_to_uid: dict[str, int] = {}
@@ -11291,6 +11298,11 @@ class Scheduler:
     # took 20-30 ms and one from the hot cache about 12 ms, so 8 blocks stay
     # under one prompt chunk (about 0.3 s).
     _RESTORE_BLOCKS_PER_STEP = 8
+    # A step's restore work also ends once it has taken this long in all,
+    # checked after each block or layer. Layer costs vary: on an M5 Ultra a
+    # 450K-token restore spent about 0.22 s building its 40 layers, nearly all
+    # of it in the 10 attention layers.
+    _RESTORE_STEP_SECONDS = 0.25
 
     @staticmethod
     def _store_extra_keys_match(
@@ -11434,7 +11446,7 @@ class Scheduler:
 
     def _should_defer_for_chunked_restore(self, request: Request) -> bool:
         restore = self._chunked_restores.get(request.request_id)
-        if restore is None or restore.loaded:
+        if restore is None or restore.ready:
             return False
         if self._restore_block_budget <= 0:
             return True
@@ -11447,47 +11459,76 @@ class Scheduler:
             raise
 
     def _advance_chunked_restore(self, restore: _ChunkedRestore) -> bool:
-        """Load blocks up to this step's budget; True until the layers can be built.
+        """Run this step's share of a restore; True until the request can be admitted.
 
-        With nothing else decoding or prefilling there is no one to stall, so
-        the caller finishes the restore in one go.
+        A step's restore work ends after the block budget or
+        _RESTORE_STEP_SECONDS in all, whichever comes first; a deferral spends
+        the rest of the step's budget, so the caller's next look at the queue
+        head runs no second share. A restore that spans steps builds its
+        layers on a step that has loaded no block. A bounded one (see
+        _RESTORE_BOUND_MIN_TOKENS) builds them as timed pieces and is then
+        admitted on a step that has done none of its work; a smaller one
+        builds lazily and is admitted on the step that builds it. With
+        nothing else decoding or prefilling there is no one to stall, so the
+        caller finishes the restore in one go.
         """
         if not (self.running or self.prefilling):
             return False
         started = time.perf_counter()
-        loaded = 0
+        loaded = layers = 0
         deferred = False
         try:
             for progress in restore.steps:
                 if progress is _RESTORE_STARTING:
-                    deferred = self._restore_block_budget <= 0
+                    deferred = (
+                        self._restore_block_budget <= 0
+                        or self._restore_step_seconds >= self._RESTORE_STEP_SECONDS
+                    )
                     if deferred:
                         return True
                     continue
                 if progress is RESTORE_BLOCKS_LOADED:
-                    restore.loaded = True
-                    # A restore that already spanned steps builds its layers
-                    # on a step that has loaded no block.
                     deferred = (
                         restore.slices > 0
                         and self._restore_block_budget < self._RESTORE_BLOCKS_PER_STEP
                     )
+                    if deferred:
+                        return True
+                    continue
+                if progress is _RESTORE_READY:
+                    restore.ready = True
+                    deferred = restore.slices > 0 and bool(loaded or layers)
                     return deferred
-                loaded += 1
-                self._restore_block_budget -= 1
-                if self._restore_block_budget <= 0:
+                if progress is RESTORE_LAYER_DONE:
+                    layers += 1
+                else:
+                    loaded += 1
+                    self._restore_block_budget -= 1
+                if (
+                    self._restore_block_budget <= 0
+                    or self._restore_step_seconds + time.perf_counter() - started
+                    >= self._RESTORE_STEP_SECONDS
+                ):
                     deferred = True
                     return True
-            return False
+            # Done without a ready point: no hit, a restore that does not
+            # pause, or one that failed and ends as a cache miss. One that
+            # spans steps is admitted on a step that does none of its work.
+            restore.ready = True
+            deferred = restore.slices > 0 and bool(loaded or layers)
+            return deferred
         finally:
-            if loaded:
+            self._restore_step_seconds += time.perf_counter() - started
+            if loaded or layers:
                 restore.blocks += loaded
+                restore.layers += layers
                 restore.slices += 1
                 # Like a prompt chunk, a slice owes the decoding rows their
                 # share of time before the next one runs.
                 self._accrue_decode_debt(time.perf_counter() - started)
             if deferred:
                 restore.deferrals += 1
+                self._restore_block_budget = 0
 
     def _close_chunked_restores(self) -> None:
         for restore in self._chunked_restores.values():
@@ -11496,6 +11537,11 @@ class Scheduler:
 
     def _drop_chunked_restore(self, request_id: str) -> None:
         restore = self._chunked_restores.pop(request_id)
+        if restore.steps.gi_frame is None:
+            # Already finished: a failed restore that ended as a cache miss
+            # and waits a step for admission. Its request is prepared and
+            # holds no block references.
+            return
         restore.steps.close()
         # Returns the lookup's block references; the blocks stay cached.
         self._release_paged_cache_for_request(request_id)
@@ -11668,11 +11714,11 @@ class Scheduler:
         """Prepare the request's prefix cache.
 
         With ``chunked``, while other requests decode or prefill, a restore
-        loads at most this step's block budget and is kept in
-        ``_chunked_restores``: the caller keeps the request waiting, and
-        ``_should_defer_for_chunked_restore`` loads the remaining blocks on
-        later steps. Once every block is loaded, the next call builds the
-        layers and finishes the preparation.
+        runs at most this step's share (see _advance_chunked_restore) and is
+        kept in ``_chunked_restores``: the caller keeps the request waiting,
+        and ``_should_defer_for_chunked_restore`` runs the rest on later
+        steps: loading the blocks and building the layers. Once that is done,
+        the next call sets the request's cache fields.
         """
         restore = (
             self._chunked_restores.pop(request.request_id, None) if chunked else None
@@ -11691,14 +11737,19 @@ class Scheduler:
         for progress in restore.steps:
             if progress is None:
                 restore.blocks += 1
+            elif progress is RESTORE_LAYER_DONE:
+                restore.layers += 1
         if restore.deferrals:
-            # Building the layers is this step's restore work.
+            # Admitting the request is this step's restore work.
             self._restore_block_budget = 0
             logger.info(
-                "Chunked prefix cache restore for %s: %d blocks over %.2fs",
+                "Chunked prefix cache restore for %s: %d blocks over %.2fs "
+                "(%d steps of work, %d layers built one at a time)",
                 request.request_id,
                 restore.blocks,
                 time.monotonic() - restore.started_s,
+                restore.slices,
+                restore.layers,
             )
 
     def _prefix_cache_restore_steps(
@@ -11785,11 +11836,12 @@ class Scheduler:
                 # the reads all land on the layer build, so slicing the loads
                 # would only delay the request.
                 paused_s = 0.0
-                if (
+                stepped = (
                     chunked
                     and not bypass_hot_cache
                     and int(getattr(self.config, "hot_cache_max_size", 0) or 0) > 0
-                ):
+                )
+                if stepped:
                     paused = time.perf_counter()
                     yield _RESTORE_STARTING
                     paused_s += time.perf_counter() - paused
@@ -11830,6 +11882,11 @@ class Scheduler:
                     restore_cache = getattr(self.model, "restore_cache", None)
                     if restore_cache is not None:
                         reconstructed = restore_cache(reconstructed)
+                    if stepped:
+                        # Nothing is set on the request before this point, so
+                        # a restore dropped while paused leaves the request as
+                        # it was.
+                        yield _RESTORE_READY
                     request.prompt_cache = reconstructed
                     request.block_table = block_table
                     request.cached_tokens = block_table.num_tokens
@@ -14011,6 +14068,7 @@ class Scheduler:
         # Track SpecPrefill: these requests must be alone (RoPE patching affects whole model)
         batch_specprefill_status: bool | None = None
         self._restore_block_budget = self._RESTORE_BLOCKS_PER_STEP
+        self._restore_step_seconds = 0.0
         # Only the head of the queue holds a paused restore. One that a requeue
         # placed another request in front of returns its block references, and
         # starts over when it is the head again.

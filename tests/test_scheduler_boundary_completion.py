@@ -7,6 +7,7 @@ import logging
 import math
 import struct
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -17,10 +18,12 @@ import pytest
 from mlx_lm.generate import BatchGenerator
 from mlx_lm.models.qwen3_5 import Model, ModelArgs
 
+import omlx.cache.prefix_cache as prefix_cache_module
+import omlx.scheduler as scheduler_module
 from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
 from omlx.cache.paged_cache import PagedCacheManager
 from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
-from omlx.cache.prefix_cache import BlockAwarePrefixCache
+from omlx.cache.prefix_cache import RESTORE_BLOCKS_LOADED, BlockAwarePrefixCache
 from omlx.patches.turboquant_attention import apply_turboquant_attention_patch
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import (
@@ -1235,9 +1238,15 @@ def test_cached_requests_restore_in_arrival_order_within_the_block_budget(
         second = _cached_request(document, blocks, "second", suffix=(29, 30))
         scheduler.add_request(first)
         scheduler.add_request(second)
-        _step_until(
-            scheduler, probe, lambda: first.is_finished() and second.is_finished()
-        )
+        admitted = {}
+
+        def done():
+            for request in (first, second):
+                if request not in scheduler.waiting:
+                    admitted.setdefault(request.request_id, probe.step)
+            return first.is_finished() and second.is_finished()
+
+        _step_until(scheduler, probe, done)
     finally:
         scheduler.shutdown()
 
@@ -1251,6 +1260,8 @@ def test_cached_requests_restore_in_arrival_order_within_the_block_budget(
     assert not set(steps_with_loads) & set(builds["first"] + builds["second"])
     assert max(loads["first"]) < builds["first"][0] < min(loads["second"])
     assert max(loads["second"]) < builds["second"][0]
+    # Admitting a restored request is its step's restore work.
+    assert admitted["first"] not in steps_with_loads
 
 
 def test_cache_error_recovery_closes_a_paused_restore(
@@ -1487,3 +1498,453 @@ def test_rows_requeued_for_recovery_stay_ahead_of_a_paused_restore(
         scheduler.shutdown()
     assert admitted == ["requeued", "cached"]
     assert cached.cached_tokens == 4 * blocks
+
+
+def _prefix_snapshot(caches):
+    """_cache_snapshot over the tokens a cache holds, not its spare capacity.
+
+    A plain KV cache's state is its whole buffer and its offset.
+    """
+    trimmed = []
+    for cache in caches:
+        if type(cache) in scheduler_module._STEP_GROWN_KV_CACHE_TYPES:
+            offset = cache.offset
+            cache = SimpleNamespace(
+                state=(
+                    cache.keys[..., :offset, :],
+                    cache.values[..., :offset, :],
+                    offset,
+                )
+            )
+        trimmed.append(cache)
+    return _cache_snapshot(trimmed)
+
+
+class _RestorePieces:
+    """Record the step of each layer build and cache grow, and the restored cache.
+
+    The snapshot is taken when the request's cache fields are set.
+    """
+
+    def __init__(self, monkeypatch, probe):
+        self.builds = []
+        self.grows = []  # (step, capacity)
+        self.snapshots = {}
+        settle = BlockAwarePrefixCache._settle_restored_layer
+        grow = scheduler_module._grow_kv_capacity
+        prepare = Scheduler._prepare_prefix_cache_for_request
+        pieces = self
+
+        def settling(cache, *args, **kwargs):
+            pieces.builds.append(probe.step)
+            return settle(cache, *args, **kwargs)
+
+        def growing(cache, capacity):
+            pieces.grows.append((probe.step, capacity))
+            return grow(cache, capacity)
+
+        def preparing(scheduler, request, *args, **kwargs):
+            result = prepare(scheduler, request, *args, **kwargs)
+            rid = request.request_id
+            if request.prompt_cache is not None and rid not in pieces.snapshots:
+                pieces.snapshots[rid] = _prefix_snapshot(request.prompt_cache)
+            return result
+
+        monkeypatch.setattr(BlockAwarePrefixCache, "_settle_restored_layer", settling)
+        monkeypatch.setattr(scheduler_module, "_grow_kv_capacity", growing)
+        monkeypatch.setattr(Scheduler, "_prepare_prefix_cache_for_request", preparing)
+
+
+def _pieces_rig(mock_tokenizer, tmp_path, monkeypatch, blocks):
+    scheduler, probe, document = _stored_rig(
+        mock_tokenizer, tmp_path, monkeypatch, blocks, 10**6
+    )
+    # Build layer by layer, as a restore of 64K tokens or more does.
+    monkeypatch.setattr(prefix_cache_module, "_RESTORE_BOUND_MIN_TOKENS", 1)
+    return scheduler, probe, document, _RestorePieces(monkeypatch, probe)
+
+
+def _restore_in_pieces(scheduler, probe, pieces, cached, other):
+    """Step until *cached* (and *other*) finish; return when each piece ran."""
+    pieces.builds.clear()
+    pieces.grows.clear()
+    probe.loads.clear()
+    scheduler.add_request(cached)
+    admitted = None
+    tokens_before = {}
+    for _ in range(300):
+        probe.step += 1
+        tokens_before[probe.step] = other.num_output_tokens if other else 0
+        scheduler.step()
+        if admitted is None and cached not in scheduler.waiting:
+            admitted = probe.step
+        if cached.is_finished() and (other is None or other.is_finished()):
+            break
+    assert cached.is_finished() and (other is None or other.is_finished())
+    return SimpleNamespace(
+        loads=list(probe.loads),
+        builds=list(pieces.builds),
+        grows=list(pieces.grows),
+        admitted=admitted,
+        tokens_before=tokens_before,
+    )
+
+
+def test_restore_builds_a_layer_per_step_while_another_row_decodes(
+    mock_tokenizer, tmp_path, monkeypatch
+):
+    blocks = 7
+    scheduler, probe, document, pieces = _pieces_rig(
+        mock_tokenizer, tmp_path, monkeypatch, blocks
+    )
+    try:
+        # Control: nothing else running, so the restore runs in one go.
+        lone = _cached_request(document, blocks, "lone", suffix=(30, 29))
+        whole = _restore_in_pieces(scheduler, probe, pieces, lone, None)
+        other = _start_decoding_row(scheduler, "other", 20)
+        # Every block and layer is its own step's share.
+        monkeypatch.setattr(Scheduler, "_RESTORE_STEP_SECONDS", 0.0)
+        cached = _cached_request(document, blocks, "cached", suffix=(29, 30))
+        spread = _restore_in_pieces(scheduler, probe, pieces, cached, other)
+    finally:
+        scheduler.shutdown()
+
+    assert lone.cached_tokens == cached.cached_tokens == 4 * blocks
+    assert cached.num_output_tokens == 2
+    # The control's pieces all ran in its admission step.
+    assert len(whole.builds) == 2
+    assert set(whole.loads + whole.builds) == {whole.admitted}
+
+    # One piece per step, in order, the other row decoding between them.
+    assert len(spread.loads) == blocks and len(spread.builds) == 2
+    work = spread.loads + spread.builds
+    assert len(set(work)) == len(work) == blocks + 2
+    assert max(spread.loads) < min(spread.builds)
+    assert max(spread.builds) < spread.admitted
+    assert _decoded_between_restore_steps(work, spread.tokens_before)
+    assert spread.admitted not in work
+    # The first prefill chunk still grows the KV cache, after admission.
+    assert [step for step, _c in whole.grows] == [whole.admitted]
+    assert [step for step, _c in spread.grows] == [spread.admitted]
+    assert [c for _s, c in spread.grows] == [c for _s, c in whole.grows]
+
+    assert _same_snapshot(pieces.snapshots["cached"], pieces.snapshots["lone"])
+    flipped = [
+        value.copy() if isinstance(value, np.ndarray) else value
+        for value in pieces.snapshots["cached"]
+    ]
+    index = next(
+        i for i, v in enumerate(flipped) if isinstance(v, np.ndarray) and v.size
+    )
+    flipped[index].view(np.uint8).reshape(-1)[0] ^= 1
+    assert not _same_snapshot(flipped, pieces.snapshots["lone"])
+
+
+@pytest.mark.parametrize("phase", ["build", "ready"])
+@pytest.mark.parametrize("how", ["abort", "requeue"])
+def test_restore_paused_while_building_or_ready_leaves_the_request_as_it_was(
+    mock_tokenizer, tmp_path, monkeypatch, phase, how
+):
+    blocks = 6
+    scheduler, probe, document, pieces = _pieces_rig(
+        mock_tokenizer, tmp_path, monkeypatch, blocks
+    )
+    if phase == "build":
+        # Paused after its first layer.
+        monkeypatch.setattr(Scheduler, "_RESTORE_STEP_SECONDS", 0.0)
+    else:
+        # Paused at its ready point: its build ran on a step that loaded no
+        # block, so admission waits for the next step.
+        monkeypatch.setattr(Scheduler, "_RESTORE_BLOCKS_PER_STEP", 2)
+        monkeypatch.setattr(Scheduler, "_RESTORE_STEP_SECONDS", 10**6)
+    try:
+        other = _start_decoding_row(scheduler, "other", 20)
+        pieces.builds.clear()
+        cached = _cached_request(document, blocks, "cached")
+        scheduler.add_request(cached)
+        paged = scheduler.paged_cache_manager
+
+        def reached():
+            if phase == "build":
+                return bool(pieces.builds)
+            restore = scheduler._chunked_restores.get("cached")
+            return restore is not None and restore.ready
+
+        for _ in range(50):
+            probe.step += 1
+            scheduler.step()
+            if reached():
+                break
+        restore = scheduler._chunked_restores["cached"]
+        assert restore.ready == (phase == "ready")
+        assert len(pieces.builds) == (1 if phase == "build" else 2)
+        assert cached.prompt_cache is None and cached.block_table is None
+        assert cached.cached_tokens == 0
+        block_ids = list(paged.get_block_table("cached").block_ids)
+        assert len(block_ids) == blocks
+        refs = [paged.allocated_blocks[bid].ref_count for bid in block_ids]
+
+        if how == "abort":
+            scheduler.abort_request("cached")
+            scheduler.step()
+            assert "cached" not in scheduler.requests
+        else:
+            blocker = Request(
+                request_id="blocker",
+                prompt=[24, 23, 22, 21, 20],
+                sampling_params=SamplingParams(max_tokens=2, temperature=0),
+            )
+            scheduler.add_request(blocker)
+            scheduler.waiting.remove(blocker)
+            scheduler.waiting.appendleft(blocker)
+            scheduler._admission_paused = True
+            scheduler.step()
+            assert [r.request_id for r in scheduler.waiting] == ["blocker", "cached"]
+            assert cached.prompt_cache is None and cached.cached_tokens == 0
+
+        assert "cached" not in scheduler._chunked_restores
+        assert restore.steps.gi_frame is None
+        # One reference per block returned; the blocks stay cached.
+        assert [paged.allocated_blocks[bid].ref_count for bid in block_ids] == [
+            ref - 1 for ref in refs
+        ]
+        if how == "requeue":
+            assert paged.get_block_table("cached") is None
+            scheduler._admission_paused = False
+            _step_until(
+                scheduler,
+                probe,
+                lambda: cached.is_finished() and blocker.is_finished(),
+            )
+            assert cached.cached_tokens == 4 * blocks
+        _step_until(scheduler, probe, other.is_finished)
+        assert other.num_output_tokens == 48
+    finally:
+        scheduler.shutdown()
+
+
+def test_restored_request_is_admitted_on_a_step_after_its_last_piece(
+    mock_tokenizer, tmp_path, monkeypatch
+):
+    blocks = 6
+    scheduler, probe, document, pieces = _pieces_rig(
+        mock_tokenizer, tmp_path, monkeypatch, blocks
+    )
+    monkeypatch.setattr(Scheduler, "_RESTORE_BLOCKS_PER_STEP", 2)
+    # Only the block budget splits the work here, so the steps do not depend
+    # on how fast this machine runs.
+    monkeypatch.setattr(Scheduler, "_RESTORE_STEP_SECONDS", 10**6)
+    try:
+        other = _start_decoding_row(scheduler, "other", 20)
+        cached = _cached_request(document, blocks, "cached")
+        spread = _restore_in_pieces(scheduler, probe, pieces, cached, other)
+    finally:
+        scheduler.shutdown()
+    assert cached.cached_tokens == 4 * blocks
+    load_steps = sorted(set(spread.loads))
+    assert len(load_steps) == 3
+    # The layers are built together on the next step ...
+    assert len(spread.builds) == 2
+    assert set(spread.builds) == {max(load_steps) + 1}
+    # ... and the request is admitted on the step after that.
+    assert spread.admitted == max(spread.builds) + 1
+
+
+def _wrap_restore_steps(monkeypatch, on_progress=None, result=lambda value: value):
+    """Wrap reconstruct_cache_steps: call on_progress(progress, block_table) per
+    yield, and map the result."""
+    steps = BlockAwarePrefixCache.reconstruct_cache_steps
+
+    def wrapped(cache, block_table, *args, **kwargs):
+        inner = steps(cache, block_table, *args, **kwargs)
+        while True:
+            try:
+                progress = next(inner)
+            except StopIteration as done:
+                return result(done.value)
+            if on_progress is not None:
+                on_progress(progress, block_table)
+            yield progress
+
+    monkeypatch.setattr(BlockAwarePrefixCache, "reconstruct_cache_steps", wrapped)
+
+
+def test_restore_time_limit_counts_the_whole_step(
+    mock_tokenizer, tmp_path, monkeypatch
+):
+    # A two-block restore finishes in its first share and leaves the step's
+    # block budget, so a longer restore behind it starts in the same step,
+    # but only with the time left. Blocks are slow, so the 0.2 s margins
+    # dwarf this machine's own overhead.
+    load_seconds, limit = 0.25, 0.7
+    blocks = 6
+    scheduler, probe, document = _stored_rig(
+        mock_tokenizer, tmp_path, monkeypatch, blocks, 10**6
+    )
+    monkeypatch.setattr(Scheduler, "_RESTORE_STEP_SECONDS", limit)
+    _wrap_restore_steps(
+        monkeypatch,
+        on_progress=lambda progress, _table: (
+            progress is None and time.sleep(load_seconds)
+        ),
+    )
+    try:
+        other = _start_decoding_row(scheduler, "other", 20)
+        probe.owners.clear()
+        first = _cached_request(document, 2, "first")
+        second = _cached_request(document, blocks, "second", suffix=(29, 30))
+        scheduler.add_request(first)
+        scheduler.add_request(second)
+        _step_until(
+            scheduler,
+            probe,
+            lambda: first.is_finished()
+            and second.is_finished()
+            and other.is_finished(),
+        )
+    finally:
+        scheduler.shutdown()
+    assert first.cached_tokens == 2 * 4
+    assert second.cached_tokens == 4 * blocks
+    loads = {}
+    for step, owner, kind in probe.owners:
+        if kind == "load":
+            loads.setdefault(owner, []).append(step)
+    shared = loads["first"][0]
+    assert loads["first"] == [shared, shared] == [min(loads["second"])] * 2
+    # 0.5 s of the step's 0.7 s went to the first restore: one block left.
+    assert loads["second"].count(shared) == 1
+    # The next step starts with the whole limit again.
+    assert loads["second"].count(shared + 1) >= 2
+
+
+def test_restore_that_fails_after_spanning_steps_is_admitted_on_a_later_step(
+    mock_tokenizer, tmp_path, monkeypatch
+):
+    blocks = 6
+    scheduler, probe, document, pieces = _pieces_rig(
+        mock_tokenizer, tmp_path, monkeypatch, blocks
+    )
+    monkeypatch.setattr(Scheduler, "_RESTORE_BLOCKS_PER_STEP", 2)
+    monkeypatch.setattr(Scheduler, "_RESTORE_STEP_SECONDS", 10**6)
+    # Every block loads and every layer builds, then the restore reports
+    # failure, as a cache whose layers do not check out does.
+    _wrap_restore_steps(monkeypatch, result=lambda value: None)
+    try:
+        other = _start_decoding_row(scheduler, "other", 20)
+        cached = _cached_request(document, blocks, "cached")
+        spread = _restore_in_pieces(scheduler, probe, pieces, cached, other)
+    finally:
+        scheduler.shutdown()
+    # Admitted as a cache miss, on the step after the failed build.
+    assert cached.cached_tokens == 0 and cached.num_output_tokens == 2
+    load_steps = sorted(set(spread.loads))
+    assert len(load_steps) == 3
+    assert set(spread.builds) == {max(load_steps) + 1}
+    assert spread.admitted == max(spread.builds) + 1
+
+
+def _load_steps(probe):
+    loads = {}
+    for step, owner, kind in probe.owners:
+        if kind == "load":
+            loads.setdefault(owner, []).append(step)
+    return loads
+
+
+def test_restore_does_not_start_once_the_step_time_is_spent(
+    mock_tokenizer, tmp_path, monkeypatch
+):
+    # The first restore spends the step's time in work no block or layer
+    # check sees (here its block bookkeeping), then is admitted. The restore
+    # behind it must not load a block in that step.
+    limit = 0.3
+    blocks = 6
+    scheduler, probe, document = _stored_rig(
+        mock_tokenizer, tmp_path, monkeypatch, blocks, 10**6
+    )
+    monkeypatch.setattr(Scheduler, "_RESTORE_STEP_SECONDS", limit)
+    _wrap_restore_steps(
+        monkeypatch,
+        on_progress=lambda progress, table: (
+            progress is RESTORE_BLOCKS_LOADED
+            and table.request_id == "first"
+            and time.sleep(limit + 0.1)
+        ),
+    )
+    try:
+        other = _start_decoding_row(scheduler, "other", 20)
+        probe.owners.clear()
+        first = _cached_request(document, 1, "first")
+        second = _cached_request(document, blocks, "second", suffix=(29, 30))
+        scheduler.add_request(first)
+        scheduler.add_request(second)
+        _step_until(
+            scheduler,
+            probe,
+            lambda: first.is_finished()
+            and second.is_finished()
+            and other.is_finished(),
+        )
+    finally:
+        scheduler.shutdown()
+    assert first.cached_tokens == 4 and second.cached_tokens == 4 * blocks
+    loads = _load_steps(probe)
+    assert len(loads["first"]) == 1
+    assert min(loads["second"]) > loads["first"][0]
+
+
+def test_dropping_a_finished_failed_restore_leaves_its_cache_miss_as_it_is(
+    mock_tokenizer, tmp_path, monkeypatch, caplog
+):
+    blocks = 6
+    scheduler, probe, document, pieces = _pieces_rig(
+        mock_tokenizer, tmp_path, monkeypatch, blocks
+    )
+    monkeypatch.setattr(Scheduler, "_RESTORE_BLOCKS_PER_STEP", 2)
+    monkeypatch.setattr(Scheduler, "_RESTORE_STEP_SECONDS", 10**6)
+    _wrap_restore_steps(monkeypatch, result=lambda value: None)
+    lookups = []
+    fetch = BlockAwarePrefixCache.fetch_cache
+
+    def counting(cache, request_id, *args, **kwargs):
+        lookups.append(request_id)
+        return fetch(cache, request_id, *args, **kwargs)
+
+    monkeypatch.setattr(BlockAwarePrefixCache, "fetch_cache", counting)
+    try:
+        other = _start_decoding_row(scheduler, "other", 20)
+        cached = _cached_request(document, blocks, "cached")
+        scheduler.add_request(cached)
+        for _ in range(50):
+            probe.step += 1
+            scheduler.step()
+            restore = scheduler._chunked_restores.get("cached")
+            if restore is not None and restore.ready:
+                break
+        # Failed and finished, waiting a step for admission as a cache miss.
+        assert restore.steps.gi_frame is None
+        blocker = Request(
+            request_id="blocker",
+            prompt=[24, 23, 22, 21, 20],
+            sampling_params=SamplingParams(max_tokens=2, temperature=0),
+        )
+        scheduler.add_request(blocker)
+        scheduler.waiting.remove(blocker)
+        scheduler.waiting.appendleft(blocker)
+        scheduler._admission_paused = True
+        with caplog.at_level(logging.INFO, logger="omlx.scheduler"):
+            scheduler.step()
+        assert "cached" not in scheduler._chunked_restores
+        assert "Prefix cache restore for cached dropped" not in caplog.text
+        scheduler._admission_paused = False
+        _step_until(
+            scheduler,
+            probe,
+            lambda: cached.is_finished() and blocker.is_finished(),
+        )
+    finally:
+        scheduler.shutdown()
+    # Admitted as the cache miss it already was, without a second lookup.
+    assert cached.cached_tokens == 0 and cached.num_output_tokens == 2
+    assert lookups.count("cached") == 1
