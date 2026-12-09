@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise completed hybrid requests through durable prefix reuse."""
 
+import concurrent.futures
 import json
 import logging
 import math
@@ -22,7 +23,12 @@ from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
 from omlx.cache.prefix_cache import BlockAwarePrefixCache
 from omlx.patches.turboquant_attention import apply_turboquant_attention_patch
 from omlx.request import Request, SamplingParams
-from omlx.scheduler import Scheduler, SchedulerConfig, _cache_base_sizes
+from omlx.scheduler import (
+    Scheduler,
+    SchedulerConfig,
+    _cache_base_sizes,
+    _InflightStoreInfo,
+)
 
 
 def _tiny_hybrid_model():
@@ -449,7 +455,7 @@ def test_prefill_tail_reuse_matches_cold_forward(
         scheduler.shutdown()
 
 
-def _chunked_scheduler_rig(mock_tokenizer, tmp_path, kind):
+def _chunked_scheduler_rig(mock_tokenizer, tmp_path, kind, hot_cache_bytes=0):
     """A chunked-prefill scheduler over a tiny model and a real paged SSD cache."""
     mx.random.seed(7)
     if kind == "gdn":
@@ -472,7 +478,10 @@ def _chunked_scheduler_rig(mock_tokenizer, tmp_path, kind):
         model=model,
         tokenizer=mock_tokenizer,
         config=SchedulerConfig(
-            paged_cache_block_size=4, prefill_step_size=4, chunked_prefill=True
+            paged_cache_block_size=4,
+            prefill_step_size=4,
+            chunked_prefill=True,
+            hot_cache_max_size=hot_cache_bytes,
         ),
     )
     paged = PagedCacheManager(
@@ -481,6 +490,7 @@ def _chunked_scheduler_rig(mock_tokenizer, tmp_path, kind):
     ssd = PagedSSDCacheManager(
         cache_dir=tmp_path / "cache",
         max_size_bytes=16 * 1024**2,
+        hot_cache_max_bytes=hot_cache_bytes,
         expected_model_name="tiny",
         expected_num_layers=len(layer_types),
         expected_block_size=4,
@@ -857,6 +867,10 @@ def test_cold_ssd_prefix_is_read_before_its_request_is_admitted(
         scheduler.shutdown()
 
 
+# Hot-cache promotion on: SSD block loads read their data, so restores slice.
+_HOT = 64 * 1024**2
+
+
 def _chunk_test_tokens(count):
     # The tiny models have 32 token ids; keep clear of 0-2.
     return [3 + i % 28 for i in range(count)]
@@ -917,21 +931,24 @@ class _RestoreProbe:
         self.loads = []
         self.builds = []
         self.results = []
+        self.owners = []  # (step, request id, "load" or "build")
         original = BlockAwarePrefixCache.reconstruct_cache_steps
         probe = self
 
-        def recording(cache, *args, **kwargs):
-            steps = original(cache, *args, **kwargs)
+        def recording(cache, block_table, *args, **kwargs):
+            steps = original(cache, block_table, *args, **kwargs)
             while True:
                 try:
                     progress = next(steps)
                 except StopIteration as done:
                     probe.builds.append(probe.step)
+                    probe.owners.append((probe.step, block_table.request_id, "build"))
                     if done.value is not None:
                         probe.results.append(_cache_snapshot(done.value))
                     return done.value
                 if progress is None:
                     probe.loads.append(probe.step)
+                    probe.owners.append((probe.step, block_table.request_id, "load"))
                 yield progress
 
         monkeypatch.setattr(
@@ -987,7 +1004,9 @@ def _restore_beside_decode(scheduler, probe, prompt, request_id, other_first):
 def test_restore_loads_a_few_blocks_per_step_while_another_row_decodes(
     mock_tokenizer, tmp_path, monkeypatch, caplog, kind
 ):
-    model, scheduler, prefix = _chunked_scheduler_rig(mock_tokenizer, tmp_path, kind)
+    model, scheduler, prefix = _chunked_scheduler_rig(
+        mock_tokenizer, tmp_path, kind, hot_cache_bytes=_HOT
+    )
     probe = _RestoreProbe(monkeypatch)
     blocks, per_step = 7, 3
     document = _chunk_test_tokens(4 * blocks + 1)
@@ -1049,7 +1068,9 @@ def _hold_restore_after_first_step(scheduler, document, blocks):
 def test_aborted_chunked_restore_releases_its_blocks_and_data(
     mock_tokenizer, tmp_path, monkeypatch
 ):
-    model, scheduler, prefix = _chunked_scheduler_rig(mock_tokenizer, tmp_path, "gdn")
+    model, scheduler, prefix = _chunked_scheduler_rig(
+        mock_tokenizer, tmp_path, "gdn", hot_cache_bytes=_HOT
+    )
     blocks = 6
     document = _chunk_test_tokens(4 * blocks + 1)
     try:
@@ -1084,7 +1105,9 @@ def test_aborted_chunked_restore_releases_its_blocks_and_data(
 def test_block_lost_between_restore_steps_restores_the_valid_prefix(
     mock_tokenizer, tmp_path, monkeypatch
 ):
-    model, scheduler, prefix = _chunked_scheduler_rig(mock_tokenizer, tmp_path, "gdn")
+    model, scheduler, prefix = _chunked_scheduler_rig(
+        mock_tokenizer, tmp_path, "gdn", hot_cache_bytes=_HOT
+    )
     blocks, lost = 6, 4
     document = _chunk_test_tokens(4 * blocks + 1)
     try:
@@ -1098,7 +1121,9 @@ def test_block_lost_between_restore_steps_restores_the_valid_prefix(
         paged = scheduler.paged_cache_manager
         block_id = paged.get_block_table("cached").block_ids[lost]
         lost_hash = paged.allocated_blocks[block_id].block_hash
-        assert scheduler.paged_ssd_cache_manager.delete_block(lost_hash)
+        ssd = scheduler.paged_ssd_cache_manager
+        ssd.delete_block(lost_hash)  # hot cache, pending writes and file
+        assert ssd.load_block_with_metadata(lost_hash, promote_to_hot_cache=False)[0] is None
         for _ in range(100):
             scheduler.step()
             if cached.is_finished():
@@ -1107,3 +1132,229 @@ def test_block_lost_between_restore_steps_restores_the_valid_prefix(
         assert cached.num_output_tokens == 2
     finally:
         scheduler.shutdown()
+
+
+def test_request_behind_a_chunked_restore_goes_first_and_the_build_waits(
+    mock_tokenizer, tmp_path, monkeypatch
+):
+    model, scheduler, prefix = _chunked_scheduler_rig(
+        mock_tokenizer, tmp_path, "gdn", hot_cache_bytes=_HOT
+    )
+    probe = _RestoreProbe(monkeypatch)
+    blocks = 7
+    document = _chunk_test_tokens(4 * blocks + 1)
+    try:
+        _run_through_scheduler(scheduler, document, len(document) - 1, "store")
+        assert scheduler.paged_ssd_cache_manager.wait_for_pending_writes(10)
+        monkeypatch.setattr(Scheduler, "_RESTORE_BLOCKS_PER_STEP", 3)
+        other = _start_decoding_row(scheduler, "other", 20)
+        probe.loads.clear()
+        probe.builds.clear()
+        cached = Request(
+            request_id="cached",
+            prompt=document[: 4 * blocks] + [30, 29],
+            sampling_params=SamplingParams(max_tokens=2, temperature=0),
+        )
+        scheduler.add_request(cached)
+        for _ in range(2):
+            probe.step += 1
+            scheduler.step()
+        assert scheduler._chunked_restores["cached"].blocks == 6
+        # Arrives as the restore loads its last block; admission promotes it.
+        short = Request(
+            request_id="short",
+            prompt=[25, 24, 23, 22, 21],
+            sampling_params=SamplingParams(max_tokens=2, temperature=0),
+        )
+        scheduler.add_request(short)
+        probe.step += 1
+        scheduler.step()
+        last_load_step = probe.step
+        assert "short" not in [r.request_id for r in scheduler.waiting]
+        assert "cached" in [r.request_id for r in scheduler.waiting]
+        for _ in range(100):
+            probe.step += 1
+            scheduler.step()
+            if cached.is_finished() and short.is_finished():
+                break
+        assert short.is_finished() and cached.is_finished()
+        assert cached.cached_tokens == 4 * blocks
+    finally:
+        scheduler.shutdown()
+    assert max(probe.loads) == last_load_step
+    assert probe.builds == [last_load_step + 1]
+
+
+def _stored_rig(mock_tokenizer, tmp_path, monkeypatch, blocks, per_step, hot=_HOT):
+    model, scheduler, prefix = _chunked_scheduler_rig(
+        mock_tokenizer, tmp_path, "gdn", hot_cache_bytes=hot
+    )
+    probe = _RestoreProbe(monkeypatch)
+    document = _chunk_test_tokens(4 * blocks + 1)
+    _run_through_scheduler(scheduler, document, len(document) - 1, "store")
+    assert scheduler.paged_ssd_cache_manager.wait_for_pending_writes(10)
+    monkeypatch.setattr(Scheduler, "_RESTORE_BLOCKS_PER_STEP", per_step)
+    probe.loads.clear()
+    probe.builds.clear()
+    probe.owners.clear()
+    return scheduler, probe, document
+
+
+def _cached_request(document, blocks, request_id, suffix=(30, 29)):
+    return Request(
+        request_id=request_id,
+        prompt=document[: 4 * blocks] + list(suffix),
+        sampling_params=SamplingParams(max_tokens=2, temperature=0),
+    )
+
+
+def _step_until(scheduler, probe, done, limit=100):
+    for _ in range(limit):
+        probe.step += 1
+        scheduler.step()
+        if done():
+            return
+    raise AssertionError("requests did not finish")
+
+
+def test_cached_requests_restore_in_arrival_order_within_the_block_budget(
+    mock_tokenizer, tmp_path, monkeypatch
+):
+    blocks, per_step = 7, 3
+    scheduler, probe, document = _stored_rig(
+        mock_tokenizer, tmp_path, monkeypatch, blocks, per_step
+    )
+    try:
+        _start_decoding_row(scheduler, "other", 20)
+        first = _cached_request(document, blocks, "first")
+        second = _cached_request(document, blocks, "second", suffix=(29, 30))
+        scheduler.add_request(first)
+        scheduler.add_request(second)
+        _step_until(
+            scheduler, probe, lambda: first.is_finished() and second.is_finished()
+        )
+    finally:
+        scheduler.shutdown()
+
+    assert first.cached_tokens == second.cached_tokens == 4 * blocks
+    loads = {}
+    builds = {}
+    for step, owner, kind in probe.owners:
+        (loads if kind == "load" else builds).setdefault(owner, []).append(step)
+    steps_with_loads = [step for step, _o, kind in probe.owners if kind == "load"]
+    assert all(steps_with_loads.count(step) <= per_step for step in steps_with_loads)
+    assert not set(steps_with_loads) & set(builds["first"] + builds["second"])
+    assert max(loads["first"]) < builds["first"][0] < min(loads["second"])
+    assert max(loads["second"]) < builds["second"][0]
+
+
+def test_cache_error_recovery_closes_a_paused_restore(
+    mock_tokenizer, tmp_path, monkeypatch, caplog
+):
+    blocks = 6
+    scheduler, probe, document = _stored_rig(
+        mock_tokenizer, tmp_path, monkeypatch, blocks, 2
+    )
+    try:
+        other, cached, restore = _hold_restore_after_first_step(
+            scheduler, document, blocks
+        )
+        # What step() runs on a cache-corruption error.
+        scheduler._recover_from_cache_error()
+        scheduler._reschedule_running_requests(is_corruption=True)
+        assert "cached" not in scheduler._chunked_restores
+        assert restore.steps.gi_frame is None
+        with caplog.at_level(logging.WARNING):
+            _step_until(
+                scheduler, probe, lambda: cached.is_finished() and other.is_finished()
+            )
+    finally:
+        scheduler.shutdown()
+    assert "unknown block" not in caplog.text
+    # A fresh lookup after the clear: the whole prefix again, or a clean miss.
+    assert cached.cached_tokens in (0, 4 * blocks)
+
+
+def test_paused_restore_is_not_held_by_a_newer_in_flight_store(
+    mock_tokenizer, tmp_path, monkeypatch
+):
+    blocks = 6
+    scheduler, probe, document = _stored_rig(
+        mock_tokenizer, tmp_path, monkeypatch, blocks, 2
+    )
+    store = concurrent.futures.Future()
+    try:
+        other, cached, restore = _hold_restore_after_first_step(
+            scheduler, document, blocks
+        )
+        scheduler._inflight_store_futures["store"] = store
+        scheduler._inflight_store_info["store"] = _InflightStoreInfo(
+            tokens=list(cached.prompt_token_ids)
+        )
+        assert scheduler._find_relevant_inflight_store(cached) is not None
+        scheduler.step()
+        assert restore.blocks == 4
+        assert "cached" not in scheduler._cache_freshness_waits
+    finally:
+        store.set_result(None)
+        scheduler._inflight_store_futures.pop("store", None)
+        scheduler._inflight_store_info.pop("store", None)
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("hot", [_HOT, 0])
+def test_restore_runs_in_one_step_unless_slicing_spreads_the_reads(
+    mock_tokenizer, tmp_path, monkeypatch, hot
+):
+    # With the hot cache on, nothing else running leaves no one to stall.
+    # With it off, block loads read no data, so slicing would spread nothing.
+    blocks = 6
+    scheduler, probe, document = _stored_rig(
+        mock_tokenizer, tmp_path, monkeypatch, blocks, 2, hot=hot
+    )
+    try:
+        other = None if hot else _start_decoding_row(scheduler, "other", 20)
+        probe.loads.clear()
+        cached = _cached_request(document, blocks, "cached")
+        scheduler.add_request(cached)
+        _step_until(
+            scheduler,
+            probe,
+            lambda: cached.is_finished() and (other is None or other.is_finished()),
+        )
+    finally:
+        scheduler.shutdown()
+    assert cached.cached_tokens == 4 * blocks
+    assert len(probe.loads) == blocks
+    assert set(probe.loads) == set(probe.builds) == {probe.loads[0]}
+
+
+def test_restore_slices_owe_the_decoding_rows_time(
+    mock_tokenizer, tmp_path, monkeypatch
+):
+    blocks = 6
+    scheduler, probe, document = _stored_rig(
+        mock_tokenizer, tmp_path, monkeypatch, blocks, 2
+    )
+    accrued = []
+    accrue = Scheduler._accrue_decode_debt
+
+    def recording(self, chunk_seconds):
+        accrued.append((probe.step, chunk_seconds))
+        return accrue(self, chunk_seconds)
+
+    try:
+        other = _start_decoding_row(scheduler, "other", 20)
+        monkeypatch.setattr(Scheduler, "_accrue_decode_debt", recording)
+        cached = _cached_request(document, blocks, "cached")
+        scheduler.add_request(cached)
+        _step_until(
+            scheduler, probe, lambda: cached.is_finished() and other.is_finished()
+        )
+    finally:
+        scheduler.shutdown()
+    load_steps = sorted(set(probe.loads))
+    assert len(load_steps) == 3
+    restore_debts = [(step, s) for step, s in accrued if step in load_steps]
+    assert sorted(step for step, _s in restore_debts) == load_steps
+    assert all(seconds > 0 for _step, seconds in restore_debts)
