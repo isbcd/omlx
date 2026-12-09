@@ -1134,7 +1134,7 @@ def test_block_lost_between_restore_steps_restores_the_valid_prefix(
         scheduler.shutdown()
 
 
-def test_request_behind_a_chunked_restore_goes_first_and_the_build_waits(
+def test_request_behind_a_chunked_restore_waits_for_its_build(
     mock_tokenizer, tmp_path, monkeypatch
 ):
     model, scheduler, prefix = _chunked_scheduler_rig(
@@ -1160,7 +1160,8 @@ def test_request_behind_a_chunked_restore_goes_first_and_the_build_waits(
             probe.step += 1
             scheduler.step()
         assert scheduler._chunked_restores["cached"].blocks == 6
-        # Arrives as the restore loads its last block; admission promotes it.
+        # Arrives as the restore loads its last block. Even with decode
+        # fairness off (the rig's setting) it is not promoted past the restore.
         short = Request(
             request_id="short",
             prompt=[25, 24, 23, 22, 21],
@@ -1170,8 +1171,7 @@ def test_request_behind_a_chunked_restore_goes_first_and_the_build_waits(
         probe.step += 1
         scheduler.step()
         last_load_step = probe.step
-        assert "short" not in [r.request_id for r in scheduler.waiting]
-        assert "cached" in [r.request_id for r in scheduler.waiting]
+        assert [r.request_id for r in scheduler.waiting] == ["cached", "short"]
         for _ in range(100):
             probe.step += 1
             scheduler.step()
@@ -1396,43 +1396,83 @@ def test_no_request_is_admitted_in_a_step_where_the_restore_loaded_blocks(
     assert admitted_at not in set(probe.loads)
 
 
-def test_paused_restore_keeps_loading_while_another_request_holds_the_head(
+def test_paused_restore_put_behind_another_request_gives_its_blocks_back(
     mock_tokenizer, tmp_path, monkeypatch
 ):
     blocks = 6
     scheduler, probe, document = _stored_rig(
         mock_tokenizer, tmp_path, monkeypatch, blocks, 2
     )
-    held = {"blocker"}
-    defer = Scheduler._should_defer_for_ssd_prefetch
-    monkeypatch.setattr(
-        Scheduler,
-        "_should_defer_for_ssd_prefetch",
-        lambda self, request: request.request_id in held or defer(self, request),
-    )
     try:
         other, cached, restore = _hold_restore_after_first_step(
             scheduler, document, blocks
         )
+        paged = scheduler.paged_cache_manager
+        block_ids = list(paged.get_block_table("cached").block_ids)
+        refs = [paged.allocated_blocks[bid].ref_count for bid in block_ids]
         blocker = Request(
             request_id="blocker",
             prompt=[24, 23, 22, 21, 20],
             sampling_params=SamplingParams(max_tokens=2, temperature=0),
         )
         scheduler.add_request(blocker)
-        # In front of the paused restore, as a requeue's appendleft puts it.
+        # In front of the paused restore, as a requeue's appendleft puts it,
+        # while the memory enforcer holds admission.
         scheduler.waiting.remove(blocker)
         scheduler.waiting.appendleft(blocker)
-        for _ in range(2):
-            scheduler.step()
-        assert restore.blocks == blocks
-        held.clear()
+        scheduler._admission_paused = True
+        scheduler.step()
+        assert "cached" not in scheduler._chunked_restores
+        assert restore.steps.gi_frame is None
+        assert paged.get_block_table("cached") is None
+        # One reference per block returned; the blocks stay cached.
+        assert [paged.allocated_blocks[bid].ref_count for bid in block_ids] == [
+            ref - 1 for ref in refs
+        ]
+        assert [r.request_id for r in scheduler.waiting] == ["blocker", "cached"]
+        scheduler._admission_paused = False
         _step_until(
             scheduler,
             probe,
             lambda: cached.is_finished() and blocker.is_finished(),
         )
     finally:
-        held.clear()
         scheduler.shutdown()
+    # It started over at the head and restored the whole prefix.
+    assert cached.cached_tokens == 4 * blocks
+
+def test_rows_requeued_for_recovery_stay_ahead_of_a_paused_restore(
+    mock_tokenizer, tmp_path, monkeypatch
+):
+    blocks = 6
+    scheduler, probe, document = _stored_rig(
+        mock_tokenizer, tmp_path, monkeypatch, blocks, 2
+    )
+    try:
+        other, cached, restore = _hold_restore_after_first_step(
+            scheduler, document, blocks
+        )
+        requeued = Request(
+            request_id="requeued",
+            prompt=[24, 23, 22, 21, 20],
+            sampling_params=SamplingParams(max_tokens=2, temperature=0),
+        )
+        scheduler.add_request(requeued)
+        # What memory requeue does: back at the front, admitted first.
+        scheduler.waiting.remove(requeued)
+        scheduler.waiting.appendleft(requeued)
+        scheduler._memory_requeue_ids.add("requeued")
+        admitted = []
+        for _ in range(200):
+            probe.step += 1
+            scheduler.step()
+            for request in (requeued, cached):
+                if request.request_id not in admitted and request not in scheduler.waiting:
+                    admitted.append(request.request_id)
+            if requeued.is_finished() and cached.is_finished() and other.is_finished():
+                break
+        assert requeued.is_finished() and cached.is_finished()
+    finally:
+        scheduler.shutdown()
+    assert admitted == ["requeued", "cached"]
     assert cached.cached_tokens == 4 * blocks

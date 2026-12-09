@@ -11434,11 +11434,8 @@ class Scheduler:
 
     def _should_defer_for_chunked_restore(self, request: Request) -> bool:
         restore = self._chunked_restores.get(request.request_id)
-        if restore is None:
+        if restore is None or restore.loaded:
             return False
-        if restore.loaded:
-            # Build the layers on a step that has loaded no block.
-            return self._restore_block_budget < self._RESTORE_BLOCKS_PER_STEP
         if self._restore_block_budget <= 0:
             return True
         try:
@@ -11497,12 +11494,21 @@ class Scheduler:
             restore.steps.close()
         self._chunked_restores.clear()
 
+    def _drop_chunked_restore(self, request_id: str) -> None:
+        restore = self._chunked_restores.pop(request_id)
+        restore.steps.close()
+        # Returns the lookup's block references; the blocks stay cached.
+        self._release_paged_cache_for_request(request_id)
+        logger.info(
+            "Prefix cache restore for %s gave back %d loaded blocks: another "
+            "request was put ahead of it; it starts over at the head",
+            request_id,
+            restore.blocks,
+        )
+
     def _promote_past_ssd_prefetch(self) -> bool:
         for index in range(1, len(self.waiting)):
             request = self.waiting[index]
-            if request.request_id in self._chunked_restores:
-                # A restore in progress resumes only at the head of the queue.
-                continue
             if self._should_defer_for_cache_freshness(request):
                 continue
             if self._should_defer_for_ssd_prefetch(request):
@@ -14005,18 +14011,12 @@ class Scheduler:
         # Track SpecPrefill: these requests must be alone (RoPE patching affects whole model)
         batch_specprefill_status: bool | None = None
         self._restore_block_budget = self._RESTORE_BLOCKS_PER_STEP
-        if self._chunked_restores and self.waiting:
-            # Restores under way keep the front of the queue, in the order they
-            # started, whatever put other requests in front of them.
-            order = {rid: index for index, rid in enumerate(self._chunked_restores)}
-            restoring = sorted(
-                (r for r in self.waiting if r.request_id in order),
-                key=lambda r: order[r.request_id],
-            )
-            if list(self.waiting)[: len(restoring)] != restoring:
-                others = [r for r in self.waiting if r.request_id not in order]
-                self.waiting.clear()
-                self.waiting.extend(restoring + others)
+        # Only the head of the queue holds a paused restore. One that a requeue
+        # or a put-back placed another request in front of gives its blocks
+        # back, and starts over when it is the head again.
+        for waiting in list(self.waiting)[1:]:
+            if waiting.request_id in self._chunked_restores:
+                self._drop_chunked_restore(waiting.request_id)
 
         while (
             self.waiting
@@ -14137,14 +14137,10 @@ class Scheduler:
                 and not self._promote_past_ssd_prefetch()
             ):
                 break
-            budget = self._restore_block_budget
+            # A restore under way holds its place: its slice is this step's
+            # prefill work, and nothing is promoted past it.
             if self._should_defer_for_chunked_restore(request):
-                if self._restore_block_budget < budget:
-                    # The slice was this pass's prefill work: the gates at
-                    # the top decide whether anything else is admitted.
-                    continue
-                if not self._promote_past_ssd_prefetch():
-                    break
+                break
 
             request = self.waiting.popleft()
             self._cache_freshness_waits.pop(request.request_id, None)
@@ -14171,8 +14167,7 @@ class Scheduler:
             with mx.stream(self._stream):
                 self._prepare_prefix_cache_for_request(request, chunked=True)
             if request.request_id in self._chunked_restores:
-                # Its remaining blocks load on later steps, between decodes;
-                # each step starts by putting restores back in start order.
+                # Its remaining blocks load on later steps, between decodes.
                 self.waiting.appendleft(request)
                 continue
 
