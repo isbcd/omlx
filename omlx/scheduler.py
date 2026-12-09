@@ -21,7 +21,7 @@ import threading
 import time
 from array import array
 from collections import OrderedDict, defaultdict, deque
-from collections.abc import Callable, Collection, Container
+from collections.abc import Callable, Collection, Container, Generator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from enum import Enum
@@ -59,6 +59,7 @@ from .cache.paged_cache import PagedCacheManager
 from .cache.pooling_delta import compact_pooling_cache_snapshot
 from .cache.prefix_cache import (
     _RESTORE_POOL_FLUSH_BYTES,
+    RESTORE_BLOCKS_LOADED,
     BlockAwarePrefixCache,
     cachelist_pm_member_plan,
 )
@@ -725,6 +726,14 @@ class _SsdPrefetch:
     future: concurrent.futures.Future
     started_s: float
     blocks: int
+
+
+@dataclass
+class _ChunkedRestore:
+    steps: Generator[Any, None, None]
+    loaded: bool = False
+    blocks: int = 0
+    slices: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -2910,6 +2919,8 @@ class Scheduler:
         self._ssd_prefetch_executor: concurrent.futures.ThreadPoolExecutor | None = None
         self._ssd_prefetch_stop = threading.Event()
         self._prefix_cache_prepared: set[str] = set()
+        self._chunked_restores: dict[str, _ChunkedRestore] = {}
+        self._restore_block_budget = self._RESTORE_BLOCKS_PER_STEP
 
         # Mapping between our request IDs and BatchGenerator UIDs
         self.request_id_to_uid: dict[str, int] = {}
@@ -3131,6 +3142,13 @@ class Scheduler:
         Tracks total ms and invocation count per named phase. Intended for
         boundary capture / store_cache / hot cache eviction hot paths.
         """
+        t0 = time.perf_counter()
+        try:
+            yield
+        finally:
+            self._record_phase(phase, (time.perf_counter() - t0) * 1000.0)
+
+    def _record_phase(self, phase: str, elapsed_ms: float) -> None:
         # Focused cache-contract tests and third-party embedders sometimes
         # construct Scheduler via __new__ to avoid loading a model. Keep
         # diagnostics backward-compatible with those constructor-bypassing
@@ -3139,12 +3157,8 @@ class Scheduler:
             self._phase_total_ms = defaultdict(float)
         if not hasattr(self, "_phase_count"):
             self._phase_count = defaultdict(int)
-        t0 = time.perf_counter()
-        try:
-            yield
-        finally:
-            self._phase_total_ms[phase] += (time.perf_counter() - t0) * 1000.0
-            self._phase_count[phase] += 1
+        self._phase_total_ms[phase] += elapsed_ms
+        self._phase_count[phase] += 1
 
     def get_phase_stats(self) -> dict[str, dict[str, float]]:
         """Return accumulated phase timings for diagnostics.
@@ -6256,6 +6270,9 @@ class Scheduler:
         prefetch = self._ssd_prefetches.pop(request_id, None)
         if prefetch is not None:
             prefetch.future.cancel()
+        restore = self._chunked_restores.pop(request_id, None)
+        if restore is not None:
+            restore.steps.close()
         self._prefix_cache_prepared.discard(request_id)
         self._throttle_notified_requests.discard(request_id)
         self._clear_memory_admission_blocker(request_id)
@@ -11262,6 +11279,11 @@ class Scheduler:
     _CACHE_FRESHNESS_WAIT_MIN_PROMPT_RATIO = 0.30
     _CACHE_FRESHNESS_WAIT_TIMEOUT_S = 4.0
     _SSD_PREFETCH_MIN_BYTES = 256 * 1024**2
+    # Prefix cache blocks a restore loads per scheduler step while other
+    # requests decode or prefill. On an M5 Ultra a block read from an SSD file
+    # took 20-30 ms and one from the hot cache about 12 ms, so 8 blocks stay
+    # under one prompt chunk (about 0.3 s).
+    _RESTORE_BLOCKS_PER_STEP = 8
 
     @staticmethod
     def _store_extra_keys_match(
@@ -11403,9 +11425,57 @@ class Scheduler:
         )
         return True
 
+    def _should_defer_for_chunked_restore(self, request: Request) -> bool:
+        restore = self._chunked_restores.get(request.request_id)
+        if restore is None or restore.loaded:
+            return False
+        if self._restore_block_budget <= 0:
+            return True
+        try:
+            with mx.stream(self._stream):
+                return self._advance_chunked_restore(restore)
+        except BaseException:
+            # The restore is finished; a later admission starts it again.
+            self._chunked_restores.pop(request.request_id, None)
+            raise
+
+    def _advance_chunked_restore(self, restore: _ChunkedRestore) -> bool:
+        """Load blocks up to this step's budget; True until the layers can be built.
+
+        With nothing else decoding or prefilling there is no one to stall, so
+        the caller finishes the restore in one go.
+        """
+        if not (self.running or self.prefilling):
+            return False
+        loaded = 0
+        try:
+            for progress in restore.steps:
+                if progress is RESTORE_BLOCKS_LOADED:
+                    restore.loaded = True
+                    # A restore that already spanned steps builds its layers
+                    # on a step of their own, not after this step's blocks.
+                    return loaded > 0 and restore.slices > 0
+                loaded += 1
+                self._restore_block_budget -= 1
+                if self._restore_block_budget <= 0:
+                    return True
+            return False
+        finally:
+            if loaded:
+                restore.blocks += loaded
+                restore.slices += 1
+
+    def _close_chunked_restores(self) -> None:
+        for restore in self._chunked_restores.values():
+            restore.steps.close()
+        self._chunked_restores.clear()
+
     def _promote_past_ssd_prefetch(self) -> bool:
         for index in range(1, len(self.waiting)):
             request = self.waiting[index]
+            if request.request_id in self._chunked_restores:
+                # A restore in progress resumes only at the head of the queue.
+                continue
             if self._should_defer_for_cache_freshness(request):
                 continue
             if self._should_defer_for_ssd_prefetch(request):
@@ -11559,10 +11629,44 @@ class Scheduler:
         self._unreconstructible_cache_model = result
         return result
 
-    def _prepare_prefix_cache_for_request(self, request: Request) -> None:
-        if request.request_id in self._prefix_cache_prepared:
-            return
+    def _prepare_prefix_cache_for_request(
+        self, request: Request, chunked: bool = False
+    ) -> bool:
+        """Prepare the request's prefix cache; True while a restore is pending.
 
+        With ``chunked``, while other requests decode or prefill, a restore
+        loads at most this step's block budget and returns True: the caller
+        keeps the request waiting, and ``_should_defer_for_chunked_restore``
+        loads the remaining blocks on later steps. Once every block is loaded,
+        the next call builds the layers and finishes the preparation.
+        """
+        restore = self._chunked_restores.pop(request.request_id, None)
+        if request.request_id in self._prefix_cache_prepared:
+            return False
+        if restore is None:
+            restore = _ChunkedRestore(
+                self._prefix_cache_restore_steps(
+                    request, chunked and bool(self.running or self.prefilling)
+                )
+            )
+            if chunked and self._advance_chunked_restore(restore):
+                self._chunked_restores[request.request_id] = restore
+                return True
+        for progress in restore.steps:
+            if progress is None:
+                restore.blocks += 1
+        if restore.slices > 1:
+            logger.info(
+                "Chunked prefix cache restore for %s: %d blocks over %d steps",
+                request.request_id,
+                restore.blocks,
+                restore.slices,
+            )
+        return False
+
+    def _prefix_cache_restore_steps(
+        self, request: Request, chunked: bool
+    ) -> Generator[Any, None, None]:
         prefix_hook = getattr(self.model, "minimum_prefill_prefix", None)
         minimum_prefix = (
             prefix_hook(request.prompt_token_ids) if callable(prefix_hook) else 0
@@ -11638,18 +11742,41 @@ class Scheduler:
                 # partial reconstruction occurs (some blocks invalid)
                 original_tokens = block_table.num_tokens
                 reconstruct_started = time.perf_counter()
-                with self._phase_timer("prefix_cache_reconstruct"):
+                # A chunked restore pauses at each yield while other requests
+                # decode; the pauses are not restore time.
+                paused_s = 0.0
+                if chunked:
+                    restore = self.block_aware_cache.reconstruct_cache_steps(
+                        block_table,
+                        promote_to_hot_cache=not bypass_hot_cache,
+                    )
+                    try:
+                        while True:
+                            try:
+                                progress = next(restore)
+                            except StopIteration as done:
+                                reconstructed = done.value
+                                break
+                            paused = time.perf_counter()
+                            yield progress
+                            paused_s += time.perf_counter() - paused
+                    finally:
+                        restore.close()
+                else:
                     reconstructed = self.block_aware_cache.reconstruct_cache(
                         block_table,
                         promote_to_hot_cache=not bypass_hot_cache,
                     )
-                    if reconstructed is None and self._gdn_split_active():
-                        retry = self._restore_shared_system_prefix(
-                            request, original_tokens, bypass_hot_cache
-                        )
-                        if retry is not None:
-                            block_table, reconstructed = retry
-                reconstruct_ms = (time.perf_counter() - reconstruct_started) * 1000.0
+                if reconstructed is None and self._gdn_split_active():
+                    retry = self._restore_shared_system_prefix(
+                        request, original_tokens, bypass_hot_cache
+                    )
+                    if retry is not None:
+                        block_table, reconstructed = retry
+                reconstruct_ms = (
+                    time.perf_counter() - reconstruct_started - paused_s
+                ) * 1000.0
+                self._record_phase("prefix_cache_reconstruct", reconstruct_ms)
                 if block_table.num_tokens < minimum_prefix:
                     reconstructed = None
                 if reconstructed:
@@ -13836,6 +13963,7 @@ class Scheduler:
         batch_vlm_status: bool | None = None
         # Track SpecPrefill: these requests must be alone (RoPE patching affects whole model)
         batch_specprefill_status: bool | None = None
+        self._restore_block_budget = self._RESTORE_BLOCKS_PER_STEP
 
         while (
             self.waiting
@@ -13951,6 +14079,11 @@ class Scheduler:
                 and not self._promote_past_ssd_prefetch()
             ):
                 break
+            if (
+                self._should_defer_for_chunked_restore(request)
+                and not self._promote_past_ssd_prefetch()
+            ):
+                break
 
             request = self.waiting.popleft()
             self._cache_freshness_waits.pop(request.request_id, None)
@@ -13975,7 +14108,13 @@ class Scheduler:
             # gpu,0 busy — the #2330 twin-prefill hang. Same class as the
             # #2183/#2197 chunk-view and #2235 batch-KV-mutation fixes.
             with mx.stream(self._stream):
-                self._prepare_prefix_cache_for_request(request)
+                restoring = self._prepare_prefix_cache_for_request(
+                    request, chunked=True
+                )
+            if restoring:
+                # Its remaining blocks load on later steps, between decodes.
+                self.waiting.appendleft(request)
+                continue
 
             # Determine tokens to process and cache to use
             # Note: Don't use `remaining_tokens or prompt_token_ids` because empty list
@@ -16791,6 +16930,7 @@ class Scheduler:
         self._inflight_store_info.clear()
         self._cache_freshness_waits.clear()
         self._ssd_prefetches.clear()
+        self._close_chunked_restores()
         self._prefix_cache_prepared.clear()
         self.batch_generator = None
         self._current_sampler_params = None
@@ -16962,6 +17102,7 @@ class Scheduler:
             self._inflight_store_info.clear()
             self._cache_freshness_waits.clear()
             self._prefix_cache_prepared.clear()
+        self._close_chunked_restores()
         if self._ssd_prefetch_executor is not None:
             self._ssd_prefetch_stop.set()
             self._ssd_prefetch_executor.shutdown(wait=False, cancel_futures=True)

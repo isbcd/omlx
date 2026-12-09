@@ -2,6 +2,8 @@
 """Exercise completed hybrid requests through durable prefix reuse."""
 
 import json
+import logging
+import math
 import struct
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -9,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import mlx.core as mx
+import numpy as np
 import pytest
 from mlx_lm.generate import BatchGenerator
 from mlx_lm.models.qwen3_5 import Model, ModelArgs
@@ -851,4 +854,256 @@ def test_cold_ssd_prefix_is_read_before_its_request_is_admitted(
         assert cached.num_output_tokens == 2
     finally:
         release.set()
+        scheduler.shutdown()
+
+
+def _chunk_test_tokens(count):
+    # The tiny models have 32 token ids; keep clear of 0-2.
+    return [3 + i % 28 for i in range(count)]
+
+
+def _cache_snapshot(caches):
+    """Copy every value a restored cache holds, in order (arrays as numpy)."""
+    values = []
+
+    def walk(value):
+        if isinstance(value, mx.array):
+            if mx.issubdtype(value.dtype, mx.floating):
+                value = value.astype(mx.float32)
+            values.append(np.array(value))
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                walk(item)
+        else:
+            values.append(value)
+
+    for cache in caches:
+        walk(cache.state)
+        walk(getattr(cache, "meta_state", None))
+    return values
+
+
+def _same_snapshot(left, right):
+    if len(left) != len(right):
+        return False
+    for a, b in zip(left, right):
+        if isinstance(a, np.ndarray) or isinstance(b, np.ndarray):
+            if not (
+                isinstance(a, np.ndarray)
+                and isinstance(b, np.ndarray)
+                and a.dtype == b.dtype
+                and np.array_equal(a, b)
+            ):
+                return False
+        elif a != b:
+            return False
+    return True
+
+
+def _decoded_between_restore_steps(load_steps, tokens_before):
+    """True if the restore spanned steps and the other row decoded between them."""
+    steps = sorted(set(load_steps))
+    return len(steps) > 1 and all(
+        tokens_before[later] > tokens_before[earlier]
+        for earlier, later in zip(steps, steps[1:])
+    )
+
+
+class _RestoreProbe:
+    """Record the scheduler step that loads each restored block, and the result."""
+
+    def __init__(self, monkeypatch):
+        self.step = 0
+        self.loads = []
+        self.builds = []
+        self.results = []
+        original = BlockAwarePrefixCache.reconstruct_cache_steps
+        probe = self
+
+        def recording(cache, *args, **kwargs):
+            steps = original(cache, *args, **kwargs)
+            while True:
+                try:
+                    progress = next(steps)
+                except StopIteration as done:
+                    probe.builds.append(probe.step)
+                    if done.value is not None:
+                        probe.results.append(_cache_snapshot(done.value))
+                    return done.value
+                if progress is None:
+                    probe.loads.append(probe.step)
+                yield progress
+
+        monkeypatch.setattr(
+            BlockAwarePrefixCache, "reconstruct_cache_steps", recording
+        )
+
+
+def _start_decoding_row(scheduler, request_id, first_token):
+    other = Request(
+        request_id=request_id,
+        prompt=[first_token, 19, 18, 17, 16],
+        sampling_params=SamplingParams(max_tokens=48, temperature=0),
+    )
+    scheduler.add_request(other)
+    for _ in range(50):
+        scheduler.step()
+        if other.num_output_tokens:
+            break
+    assert other.num_output_tokens and not other.is_finished()
+    return other
+
+
+def _restore_beside_decode(scheduler, probe, prompt, request_id, other_first):
+    other = _start_decoding_row(scheduler, f"{request_id}-other", other_first)
+    probe.loads.clear()
+    probe.builds.clear()
+    probe.results.clear()
+    cached = Request(
+        request_id=request_id,
+        prompt=prompt,
+        sampling_params=SamplingParams(max_tokens=2, temperature=0),
+    )
+    scheduler.add_request(cached)
+    tokens_before = {}
+    for _ in range(100):
+        probe.step += 1
+        tokens_before[probe.step] = other.num_output_tokens
+        scheduler.step()
+        if cached.is_finished() and other.is_finished():
+            break
+    assert cached.is_finished() and other.is_finished()
+    assert len(probe.results) == 1
+    return SimpleNamespace(
+        request=cached,
+        loads=list(probe.loads),
+        build=probe.builds[0],
+        tokens_before=tokens_before,
+        result=probe.results[0],
+    )
+
+
+@pytest.mark.parametrize("kind", ["gdn", "rotating"])
+def test_restore_loads_a_few_blocks_per_step_while_another_row_decodes(
+    mock_tokenizer, tmp_path, monkeypatch, caplog, kind
+):
+    model, scheduler, prefix = _chunked_scheduler_rig(mock_tokenizer, tmp_path, kind)
+    probe = _RestoreProbe(monkeypatch)
+    blocks, per_step = 7, 3
+    document = _chunk_test_tokens(4 * blocks + 1)
+    try:
+        _run_through_scheduler(scheduler, document, len(document) - 1, "store")
+        assert scheduler.paged_ssd_cache_manager.wait_for_pending_writes(10)
+        monkeypatch.setattr(Scheduler, "_RESTORE_BLOCKS_PER_STEP", per_step)
+        with caplog.at_level(logging.INFO, logger="omlx.scheduler"):
+            chunked = _restore_beside_decode(
+                scheduler, probe, document[: 4 * blocks] + [30, 29], "chunked", 20
+            )
+        # Control: everything in one step, as before chunking.
+        monkeypatch.setattr(Scheduler, "_RESTORE_BLOCKS_PER_STEP", 10**6)
+        whole = _restore_beside_decode(
+            scheduler, probe, document[: 4 * blocks] + [29, 30], "whole", 21
+        )
+    finally:
+        scheduler.shutdown()
+
+    assert chunked.request.cached_tokens == whole.request.cached_tokens == 4 * blocks
+    assert chunked.request.num_output_tokens == 2
+    assert len(chunked.loads) == len(whole.loads) == blocks
+    load_steps = sorted(set(chunked.loads))
+    assert len(load_steps) == math.ceil(blocks / per_step)
+    assert all(chunked.loads.count(step) <= per_step for step in load_steps)
+    assert _decoded_between_restore_steps(chunked.loads, chunked.tokens_before)
+    # The layers are built on a step that loads no block.
+    assert chunked.build > max(load_steps)
+    assert f"Chunked prefix cache restore for chunked: {blocks} blocks over" in (
+        caplog.text
+    )
+    assert len(set(whole.loads)) == 1
+    assert not _decoded_between_restore_steps(whole.loads, whole.tokens_before)
+    assert whole.build == whole.loads[0]
+
+    assert _same_snapshot(chunked.result, whole.result)
+    # Control: one flipped byte in one tensor must be seen.
+    flipped = [value.copy() if isinstance(value, np.ndarray) else value
+               for value in chunked.result]
+    index = next(i for i, v in enumerate(flipped) if isinstance(v, np.ndarray) and v.size)
+    flipped[index].view(np.uint8).reshape(-1)[0] ^= 1
+    assert not _same_snapshot(flipped, whole.result)
+
+
+def _hold_restore_after_first_step(scheduler, document, blocks):
+    other = _start_decoding_row(scheduler, "other", 20)
+    cached = Request(
+        request_id="cached",
+        prompt=document[: 4 * blocks] + [30, 29],
+        sampling_params=SamplingParams(max_tokens=2, temperature=0),
+    )
+    scheduler.add_request(cached)
+    scheduler.step()
+    restore = scheduler._chunked_restores["cached"]
+    assert 0 < restore.blocks < blocks
+    return other, cached, restore
+
+
+def test_aborted_chunked_restore_releases_its_blocks_and_data(
+    mock_tokenizer, tmp_path, monkeypatch
+):
+    model, scheduler, prefix = _chunked_scheduler_rig(mock_tokenizer, tmp_path, "gdn")
+    blocks = 6
+    document = _chunk_test_tokens(4 * blocks + 1)
+    try:
+        _run_through_scheduler(scheduler, document, len(document) - 1, "store")
+        assert scheduler.paged_ssd_cache_manager.wait_for_pending_writes(10)
+        monkeypatch.setattr(Scheduler, "_RESTORE_BLOCKS_PER_STEP", 2)
+        other, cached, restore = _hold_restore_after_first_step(
+            scheduler, document, blocks
+        )
+        paged = scheduler.paged_cache_manager
+        block_ids = list(paged.get_block_table("cached").block_ids)
+        refs = [paged.allocated_blocks[bid].ref_count for bid in block_ids]
+
+        scheduler.abort_request("cached")
+        scheduler.step()
+
+        assert "cached" not in scheduler._chunked_restores
+        assert restore.steps.gi_frame is None
+        assert "cached" not in scheduler.requests
+        assert [paged.allocated_blocks[bid].ref_count for bid in block_ids] == [
+            ref - 1 for ref in refs
+        ]
+        for _ in range(100):
+            scheduler.step()
+            if other.is_finished():
+                break
+        assert other.is_finished() and other.num_output_tokens == 48
+    finally:
+        scheduler.shutdown()
+
+
+def test_block_lost_between_restore_steps_restores_the_valid_prefix(
+    mock_tokenizer, tmp_path, monkeypatch
+):
+    model, scheduler, prefix = _chunked_scheduler_rig(mock_tokenizer, tmp_path, "gdn")
+    blocks, lost = 6, 4
+    document = _chunk_test_tokens(4 * blocks + 1)
+    try:
+        _run_through_scheduler(scheduler, document, len(document) - 1, "store")
+        assert scheduler.paged_ssd_cache_manager.wait_for_pending_writes(10)
+        monkeypatch.setattr(Scheduler, "_RESTORE_BLOCKS_PER_STEP", 2)
+        other, cached, restore = _hold_restore_after_first_step(
+            scheduler, document, blocks
+        )
+        assert restore.blocks < lost
+        paged = scheduler.paged_cache_manager
+        block_id = paged.get_block_table("cached").block_ids[lost]
+        lost_hash = paged.allocated_blocks[block_id].block_hash
+        assert scheduler.paged_ssd_cache_manager.delete_block(lost_hash)
+        for _ in range(100):
+            scheduler.step()
+            if cached.is_finished():
+                break
+        assert cached.cached_tokens == 4 * lost
+        assert cached.num_output_tokens == 2
+    finally:
         scheduler.shutdown()

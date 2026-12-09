@@ -11,7 +11,7 @@ import math
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -138,6 +138,10 @@ _MTP_PREFIX_SNAPSHOT_MAX_ENTRIES = 4
 # gate keeps repeated small restore churn on the lazy path.
 _RESTORE_POOL_FLUSH_BYTES = 4 * 1024**3
 _RESTORE_BOUND_MIN_TOKENS = 65536
+
+# Yielded by BlockAwarePrefixCache.reconstruct_cache_steps once every block is
+# loaded, before the layers are built.
+RESTORE_BLOCKS_LOADED = object()
 
 # Depth bound for collecting a rebuilt cache object's arrays (CacheList ->
 # SizedArraysCache -> ArraysCache -> list -> array is four levels).
@@ -3348,8 +3352,26 @@ class BlockAwarePrefixCache(CacheManager):
         block_table: BlockTable,
         promote_to_hot_cache: bool = True,
     ) -> list[Any] | None:
+        """Run :meth:`reconstruct_cache_steps` to completion in one call."""
+        steps = self.reconstruct_cache_steps(block_table, promote_to_hot_cache)
+        while True:
+            try:
+                next(steps)
+            except StopIteration as done:
+                return done.value
+
+    def reconstruct_cache_steps(
+        self,
+        block_table: BlockTable,
+        promote_to_hot_cache: bool = True,
+    ) -> Generator[Any, None, list[Any] | None]:
         """
         Reconstruct cache objects from paged SSD-stored block data.
+
+        A generator: it yields None after each loaded block and
+        RESTORE_BLOCKS_LOADED once all blocks are loaded, before the layers are
+        built, so the caller can spread the block loading over several
+        scheduler steps. Its return value is the result described below.
 
         This method supports multiple cache types (KVCache, RotatingKVCache,
         ArraysCache) and uses stored type information for proper reconstruction.
@@ -3622,6 +3644,9 @@ class BlockAwarePrefixCache(CacheManager):
                     all_block_data.append(block_data)
                 valid_block_count += 1
                 valid_token_count += block.token_count
+                yield None
+
+            yield RESTORE_BLOCKS_LOADED
 
             if bound_transient and snapshot_drop_state:
                 dropped_count = snapshot_drop_state.get("dropped", 0)
