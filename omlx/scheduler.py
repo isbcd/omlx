@@ -735,6 +735,7 @@ class _ChunkedRestore:
     blocks: int = 0
     slices: int = 0
     deferrals: int = 0
+    started_s: float = field(default_factory=time.monotonic)
 
 
 # Yielded by Scheduler._prefix_cache_restore_steps after the lookup, before a
@@ -11688,10 +11689,10 @@ class Scheduler:
             # Building the layers is this step's restore work.
             self._restore_block_budget = 0
             logger.info(
-                "Chunked prefix cache restore for %s: %d blocks over %d steps",
+                "Chunked prefix cache restore for %s: %d blocks over %.2fs",
                 request.request_id,
                 restore.blocks,
-                restore.deferrals + 1,
+                time.monotonic() - restore.started_s,
             )
 
     def _prefix_cache_restore_steps(
@@ -14004,6 +14005,18 @@ class Scheduler:
         # Track SpecPrefill: these requests must be alone (RoPE patching affects whole model)
         batch_specprefill_status: bool | None = None
         self._restore_block_budget = self._RESTORE_BLOCKS_PER_STEP
+        if self._chunked_restores and self.waiting:
+            # Restores under way keep the front of the queue, in the order they
+            # started, whatever put other requests in front of them.
+            order = {rid: index for index, rid in enumerate(self._chunked_restores)}
+            restoring = sorted(
+                (r for r in self.waiting if r.request_id in order),
+                key=lambda r: order[r.request_id],
+            )
+            if list(self.waiting)[: len(restoring)] != restoring:
+                others = [r for r in self.waiting if r.request_id not in order]
+                self.waiting.clear()
+                self.waiting.extend(restoring + others)
 
         while (
             self.waiting
@@ -14124,11 +14137,14 @@ class Scheduler:
                 and not self._promote_past_ssd_prefetch()
             ):
                 break
-            if (
-                self._should_defer_for_chunked_restore(request)
-                and not self._promote_past_ssd_prefetch()
-            ):
-                break
+            budget = self._restore_block_budget
+            if self._should_defer_for_chunked_restore(request):
+                if self._restore_block_budget < budget:
+                    # The slice was this pass's prefill work: the gates at
+                    # the top decide whether anything else is admitted.
+                    continue
+                if not self._promote_past_ssd_prefetch():
+                    break
 
             request = self.waiting.popleft()
             self._cache_freshness_waits.pop(request.request_id, None)
@@ -14155,15 +14171,9 @@ class Scheduler:
             with mx.stream(self._stream):
                 self._prepare_prefix_cache_for_request(request, chunked=True)
             if request.request_id in self._chunked_restores:
-                # Its remaining blocks load on later steps, between decodes,
-                # after those of restores that started before it.
-                position = 0
-                while (
-                    position < len(self.waiting)
-                    and self.waiting[position].request_id in self._chunked_restores
-                ):
-                    position += 1
-                self.waiting.insert(position, request)
+                # Its remaining blocks load on later steps, between decodes;
+                # each step starts by putting restores back in start order.
+                self.waiting.appendleft(request)
                 continue
 
             # Determine tokens to process and cache to use
@@ -15955,9 +15965,9 @@ class Scheduler:
           logged, so the client hung until it timed out on its own.
 
         Mirrors _reschedule_generation_overflow_requests. Requests still in
-        self.waiting are left alone (they hold no cache state once
-        _recover_from_cache_error has closed their paused restores), as are
-        finished ones and those with an in-flight store_cache future.
+        self.waiting are left alone (_recover_from_cache_error closes their
+        paused restores), as are finished ones and those with an in-flight
+        store_cache future.
         """
         collected: list[Request] = []
         seen: set[str] = set()

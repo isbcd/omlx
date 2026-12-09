@@ -1358,3 +1358,81 @@ def test_restore_slices_owe_the_decoding_rows_time(
     restore_debts = [(step, s) for step, s in accrued if step in load_steps]
     assert sorted(step for step, _s in restore_debts) == load_steps
     assert all(seconds > 0 for _step, seconds in restore_debts)
+
+
+def test_no_request_is_admitted_in_a_step_where_the_restore_loaded_blocks(
+    mock_tokenizer, tmp_path, monkeypatch
+):
+    blocks = 6
+    scheduler, probe, document = _stored_rig(
+        mock_tokenizer, tmp_path, monkeypatch, blocks, 2
+    )
+    try:
+        other = _start_decoding_row(scheduler, "other", 20)
+        scheduler._decode_fairness = True  # the server default
+        probe.loads.clear()
+        cached = _cached_request(document, blocks, "cached")
+        short = Request(
+            request_id="short",
+            prompt=[25, 24, 23, 22, 21],
+            sampling_params=SamplingParams(max_tokens=2, temperature=0),
+        )
+        scheduler.add_request(cached)
+        scheduler.add_request(short)
+        admitted_at = None
+        for _ in range(300):
+            probe.step += 1
+            scheduler.step()
+            if admitted_at is None and short not in scheduler.waiting:
+                admitted_at = probe.step
+            if cached.is_finished() and short.is_finished() and other.is_finished():
+                break
+        assert cached.is_finished() and short.is_finished()
+    finally:
+        scheduler.shutdown()
+    assert cached.cached_tokens == 4 * blocks
+    assert len(set(probe.loads)) == 3
+    # A slice is that step's prefill work, as a prompt chunk is.
+    assert admitted_at not in set(probe.loads)
+
+
+def test_paused_restore_keeps_loading_while_another_request_holds_the_head(
+    mock_tokenizer, tmp_path, monkeypatch
+):
+    blocks = 6
+    scheduler, probe, document = _stored_rig(
+        mock_tokenizer, tmp_path, monkeypatch, blocks, 2
+    )
+    held = {"blocker"}
+    defer = Scheduler._should_defer_for_ssd_prefetch
+    monkeypatch.setattr(
+        Scheduler,
+        "_should_defer_for_ssd_prefetch",
+        lambda self, request: request.request_id in held or defer(self, request),
+    )
+    try:
+        other, cached, restore = _hold_restore_after_first_step(
+            scheduler, document, blocks
+        )
+        blocker = Request(
+            request_id="blocker",
+            prompt=[24, 23, 22, 21, 20],
+            sampling_params=SamplingParams(max_tokens=2, temperature=0),
+        )
+        scheduler.add_request(blocker)
+        # In front of the paused restore, as a requeue's appendleft puts it.
+        scheduler.waiting.remove(blocker)
+        scheduler.waiting.appendleft(blocker)
+        for _ in range(2):
+            scheduler.step()
+        assert restore.blocks == blocks
+        held.clear()
+        _step_until(
+            scheduler,
+            probe,
+            lambda: cached.is_finished() and blocker.is_finished(),
+        )
+    finally:
+        held.clear()
+        scheduler.shutdown()
+    assert cached.cached_tokens == 4 * blocks
