@@ -11500,8 +11500,8 @@ class Scheduler:
         # Returns the lookup's block references; the blocks stay cached.
         self._release_paged_cache_for_request(request_id)
         logger.info(
-            "Prefix cache restore for %s gave back %d loaded blocks: another "
-            "request was put ahead of it; it starts over at the head",
+            "Prefix cache restore for %s dropped after loading %d blocks: a "
+            "requeued request went ahead of it; it starts over at the head",
             request_id,
             restore.blocks,
         )
@@ -14012,8 +14012,8 @@ class Scheduler:
         batch_specprefill_status: bool | None = None
         self._restore_block_budget = self._RESTORE_BLOCKS_PER_STEP
         # Only the head of the queue holds a paused restore. One that a requeue
-        # or a put-back placed another request in front of gives its blocks
-        # back, and starts over when it is the head again.
+        # placed another request in front of returns its block references, and
+        # starts over when it is the head again.
         for waiting in list(self.waiting)[1:]:
             if waiting.request_id in self._chunked_restores:
                 self._drop_chunked_restore(waiting.request_id)

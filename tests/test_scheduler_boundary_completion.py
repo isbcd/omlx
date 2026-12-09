@@ -1046,7 +1046,9 @@ def test_restore_loads_a_few_blocks_per_step_while_another_row_decodes(
     # Control: one flipped byte in one tensor must be seen.
     flipped = [value.copy() if isinstance(value, np.ndarray) else value
                for value in chunked.result]
-    index = next(i for i, v in enumerate(flipped) if isinstance(v, np.ndarray) and v.size)
+    index = next(
+        i for i, v in enumerate(flipped) if isinstance(v, np.ndarray) and v.size
+    )
     flipped[index].view(np.uint8).reshape(-1)[0] ^= 1
     assert not _same_snapshot(flipped, whole.result)
 
@@ -1123,7 +1125,10 @@ def test_block_lost_between_restore_steps_restores_the_valid_prefix(
         lost_hash = paged.allocated_blocks[block_id].block_hash
         ssd = scheduler.paged_ssd_cache_manager
         ssd.delete_block(lost_hash)  # hot cache, pending writes and file
-        assert ssd.load_block_with_metadata(lost_hash, promote_to_hot_cache=False)[0] is None
+        loaded, _meta = ssd.load_block_with_metadata(
+            lost_hash, promote_to_hot_cache=False
+        )
+        assert loaded is None
         for _ in range(100):
             scheduler.step()
             if cached.is_finished():
@@ -1441,6 +1446,7 @@ def test_paused_restore_put_behind_another_request_gives_its_blocks_back(
     # It started over at the head and restored the whole prefix.
     assert cached.cached_tokens == 4 * blocks
 
+
 def test_rows_requeued_for_recovery_stay_ahead_of_a_paused_restore(
     mock_tokenizer, tmp_path, monkeypatch
 ):
@@ -1462,12 +1468,17 @@ def test_rows_requeued_for_recovery_stay_ahead_of_a_paused_restore(
         scheduler.waiting.remove(requeued)
         scheduler.waiting.appendleft(requeued)
         scheduler._memory_requeue_ids.add("requeued")
+        scheduler.step()
+        # Put behind the requeued row, the paused restore returned its blocks.
+        assert restore.steps.gi_frame is None
+        assert scheduler.paged_cache_manager.get_block_table("cached") is None
         admitted = []
         for _ in range(200):
             probe.step += 1
             scheduler.step()
             for request in (requeued, cached):
-                if request.request_id not in admitted and request not in scheduler.waiting:
+                waiting = request in scheduler.waiting
+                if request.request_id not in admitted and not waiting:
                     admitted.append(request.request_id)
             if requeued.is_finished() and cached.is_finished() and other.is_finished():
                 break
