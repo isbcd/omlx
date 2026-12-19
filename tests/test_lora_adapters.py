@@ -184,7 +184,7 @@ def test_adapter_info_and_compatibility(tmp_path):
         ({"modules_to_save": ["lm_head"]}, None, "modules_to_save"),
         ({"init_lora_weights": "pissa_niter_4"}, None, "residual base"),
         ({"loftq_config": {"loftq_bits": 4}}, None, "LoftQ"),
-        ({}, "lm_head", "decoder layers"),
+        ({}, "embed_tokens", "decoder layers"),
         ({}, "visual.layers.0.qkv", "decoder layers"),
     ],
 )
@@ -196,6 +196,38 @@ def test_unsupported_adapters_report_why(tmp_path, config, extra, problem):
     assert problem in info.problem
     with pytest.raises(AdapterError):
         apply_adapter(_Model(), tmp_path / "a")
+
+
+def test_lm_head_adapters_apply_only_to_qwen4(tmp_path):
+    a = mx.random.normal((RANK, DIMS)) * 0.1
+    b = mx.random.normal((HIDDEN, RANK)) * 0.1
+    tmp_path.joinpath("adapter_config.json").write_text(
+        json.dumps({"peft_type": "LORA", "r": RANK, "lora_alpha": 8})
+    )
+    mx.save_safetensors(
+        str(tmp_path / "adapter_model.safetensors"),
+        {
+            "base_model.model.lm_head.lora_A.weight": a,
+            "base_model.model.lm_head.lora_B.weight": b,
+        },
+    )
+    info = adapter_info(tmp_path)
+    config = {"model_type": "qwen4_moe", "num_hidden_layers": 2, "hidden_size": DIMS}
+    model = _Model()
+    model.lm_head = nn.Linear(DIMS, HIDDEN, bias=False)
+    x = mx.random.normal((1, 3, DIMS))
+    want = model.lm_head(x) + 2.0 * (x @ a.T) @ b.T
+
+    assert compatibility_problem(info, config) is None
+    tied = {**config, "tie_word_embeddings": True}
+    assert "embeddings" in compatibility_problem(info, tied)
+    assert "LM head" in compatibility_problem(info, {**config, "model_type": "llama"})
+    with pytest.raises(AdapterError, match="LM head"):
+        apply_adapter(model, tmp_path)
+    model.model_type = "qwen4_moe_text"
+    assert apply_adapter(model, tmp_path) == 1
+    assert _rel(model.lm_head(x), want) < 0.02
+    assert numerics_revision_for_model(model) is None
 
 
 def _quantized(weight, mode, bits, group):
@@ -371,6 +403,32 @@ def test_merge_wraps_subclasses_of_plain_projections(tmp_path, caplog):
         assert apply_adapter(model, path, merge=True) == 2
     assert isinstance(model.layers[0].mlp.down_proj, LoRALinear)
     assert "_PrefillLinear is not a plain projection" in caplog.text
+
+
+def test_merged_lm_head_keeps_the_base_cache(tmp_path):
+    a = mx.random.normal((RANK, DIMS)) * 0.1
+    b = mx.random.normal((HIDDEN, RANK)) * 0.1
+    tmp_path.joinpath("adapter_config.json").write_text(
+        json.dumps({"peft_type": "LORA", "r": RANK, "lora_alpha": 8})
+    )
+    mx.save_safetensors(
+        str(tmp_path / "adapter_model.safetensors"),
+        {
+            "base_model.model.lm_head.lora_A.weight": a,
+            "base_model.model.lm_head.lora_B.weight": b,
+        },
+    )
+    model = _Model()
+    model.model_type = "qwen4_moe_text"
+    model.lm_head = nn.Linear(DIMS, HIDDEN, bias=False)
+    x = mx.random.normal((1, 3, DIMS))
+    want = model.lm_head(x) + 2.0 * (x @ a.T) @ b.T
+
+    assert apply_adapter(model, tmp_path, merge=True) == 1
+    assert type(model.lm_head) is nn.Linear
+    assert _rel(model.lm_head(x), want) < 0.02
+    # The head does not change the KV, so the base model's cache still applies.
+    assert numerics_revision_for_model(model) is None
 
 
 _INKLING_ARGS = TextArgs(
