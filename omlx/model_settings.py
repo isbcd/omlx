@@ -16,6 +16,7 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
+from .exceptions import InvalidRequestError
 from .model_profiles import (
     MODEL_SPECIFIC_PROFILE_FIELDS,
     RENAMED_FIELDS,
@@ -32,7 +33,7 @@ from .model_profiles import (
 logger = logging.getLogger(__name__)
 
 # Current settings file format version
-SETTINGS_VERSION = 3
+SETTINGS_VERSION = 4
 
 # The Lightning MTP runtime clamps deeper requests to this global ceiling.
 # Keep API validation and runtime normalization on the same contract.
@@ -71,12 +72,18 @@ _LORA_CONFLICTS = (
 )
 
 
+def _lora_conflicts(settings: dict) -> list[tuple[str, str]]:
+    return [
+        (key, label)
+        for key, label in _LORA_CONFLICTS
+        if settings.get(key)
+        and (key, settings[key]) != ("external_engine", "splash")
+    ]
+
+
 def lora_adapter_conflict(settings: dict) -> str | None:
     """Name the first enabled setting that cannot run with a LoRA adapter."""
-    for key, label in _LORA_CONFLICTS:
-        if settings.get(key):
-            return label
-    return None
+    return next((label for _, label in _lora_conflicts(settings)), None)
 
 
 def resolve_lora_conflicts(data: dict) -> tuple:
@@ -88,7 +95,7 @@ def resolve_lora_conflicts(data: dict) -> tuple:
     """
     if not data.get("lora_adapter"):
         return data, []
-    names = [key for key, _ in _LORA_CONFLICTS if data.get(key)]
+    names = [key for key, _ in _lora_conflicts(data)]
     if not names:
         return data, []
     resolved = dict(data)
@@ -136,6 +143,8 @@ def ane_prefill_backend(model_type: str | None) -> str | None:
         return "k2"
     if model_type.startswith(("qwen3_5", "qwen3_6", "qwen3_8")):
         return "qwen"
+    if is_qwen4_exp_model_type(model_type):
+        return "qwen"
     return None
 
 
@@ -160,10 +169,23 @@ def validate_ane_prefill(settings: dict, model_type: str | None) -> None:
     fraction = ane_prefill_fraction(
         settings.get("qwen35_ane_prefill_fraction"), model_type
     )
-    valid_fraction = 0 < fraction <= 1 if backend == "k2" else 0.05 <= fraction <= 0.90
+    causal_pipeline = bool(settings.get("qwen35_ane_prefill_causal_pipeline", False))
+    max_qwen_fraction = 1.0 if causal_pipeline else 0.90
+    valid_fraction = (
+        0 < fraction <= 1
+        if backend == "k2"
+        else 0.05 <= fraction <= max_qwen_fraction
+    )
     if not valid_fraction:
-        bounds = "in (0, 1]" if backend == "k2" else "between 0.05 and 0.90"
+        bounds = (
+            "in (0, 1]"
+            if backend == "k2"
+            else f"between 0.05 and {max_qwen_fraction:.2f}"
+        )
         raise ValueError(f"MLP ANE fraction must be {bounds}.")
+    attn_mlp_fraction = settings.get("qwen35_ane_prefill_attn_mlp_fraction")
+    if attn_mlp_fraction is not None and not 0.05 <= float(attn_mlp_fraction) <= 1.0:
+        raise ValueError("Full-Attention MLP ANE fraction must be between 0.05 and 1.0.")
     shared = settings.get("qwen35_ane_prefill_shared_fraction", 1.0)
     if shared is None or not 0 <= shared <= 1:
         raise ValueError("ANE shared fraction must be in [0, 1].")
@@ -303,8 +325,13 @@ def ced_prefill_on(settings: Any) -> bool:
     return _setting(settings, "deepseek_v41_ced_prefill_enabled") is not False
 
 
-PROFILES_VERSION = 2
-TEMPLATES_VERSION = 2
+def dflash_draft_quant_on(settings: "ModelSettings | dict | None") -> bool:
+    """DFlash draft quantization unless it was saved off."""
+    return _setting(settings, "dflash_draft_quant_enabled") is not False
+
+
+PROFILES_VERSION = 3
+TEMPLATES_VERSION = 3
 
 
 def _drop_ui_default_mtp_depth(settings: dict) -> bool:
@@ -314,6 +341,24 @@ def _drop_ui_default_mtp_depth(settings: dict) -> bool:
         return False
     del settings["mtp_adaptive_max_depth"]
     return True
+
+
+_RETIRED_DFLASH_UI_FIELDS = (
+    "dflash_draft_quant_weight_bits",
+    "dflash_draft_quant_group_size",
+    "dflash_draft_window_size",
+    "dflash_block_size",
+    "dflash_verify_mode",
+)
+
+
+def _drop_dflash_ui_values(settings: dict) -> bool:
+    changed = settings.get("dflash_draft_quant_enabled") is False
+    if changed:
+        del settings["dflash_draft_quant_enabled"]
+    for field in _RETIRED_DFLASH_UI_FIELDS:
+        changed |= settings.pop(field, None) is not None
+    return changed
 
 
 _LEGACY_TURBOQUANT_PROFILE_FIELDS = frozenset(
@@ -434,7 +479,7 @@ class ModelSettings:
         specprefill_draft_model: Path to draft model for SpecPrefill.
         specprefill_keep_pct: Keep rate for SpecPrefill (0.1–0.5).
         specprefill_threshold: Min tokens to trigger SpecPrefill.
-        dflash_enabled: Enable DFlash speculative decoding. Qwen3.5-family,
+        dflash_enabled: Enable DFlash speculative decoding. Qwen4 MoE, Qwen3.5-family,
             Qwen3, Laguna and MiMo V2 targets, and GLM-5.3, Gemma 4 and Muse
             Glimmer VLM targets, draft inside the batched engine (Lightning
             MTP verify path with greedy or sampled acceptance; Qwen3, Laguna,
@@ -443,12 +488,14 @@ class ModelSettings:
         dflash_draft_model: Path/repo for DFlash draft checkpoint (None = the
             draft bundled in the target's ``dflash/`` directory, as MiMo V2
             ships it).
-        dflash_draft_quant_enabled: Enable draft model quantization.
+        dflash_draft_quant_enabled: Quantize a bf16 draft model at load
+            (None = True, 4-bit with group size 64).
         dflash_draft_quant_weight_bits: Quantization weight bits (2, 4, 8).
         dflash_draft_quant_group_size: Quantization group size (32, 64, 128).
         dflash_draft_window_size: Context tokens the drafter attends to
             (None = the draft checkpoint's sliding_window, else 2048).
-        dflash_block_size: Draft/verify tokens per cycle (None = checkpoint default).
+        dflash_block_size: Draft/verify tokens per cycle (None = checkpoint default,
+            at most 4 for a causal DFlash2 checkpoint).
         dflash_verify_mode: "adaptive", "dflash" or "off" (None = "adaptive").
             "adaptive" verifies the number of drafts per cycle that the
             Lightning MTP depth controllers pick from measured cost and
@@ -567,6 +614,9 @@ class ModelSettings:
     qwen35_ane_prefill_cpu_gdn_fraction: float = 0.0
     qwen35_ane_prefill_cpu_threads: int = 8
     qwen35_ane_prefill_cpu_shared_resource: bool = True
+    qwen35_ane_prefill_causal_pipeline: bool = False
+    qwen35_ane_prefill_attn_mlp_fraction: Optional[float] = None
+    qwen35_ane_prefill_attn_q_gate: bool = False
 
     # oQ mixed-bit QxA8 prefill kernels for Qwen3.5/3.6/3.8 and Qwen3.8 Flash-Next.
     #
@@ -658,6 +708,8 @@ class ModelSettings:
     # loaders are allowed to execute custom Python from the model repository
     # (modeling_*.py, tokenization_*.py). Off by default — see issue #926.
     trust_remote_code: bool = False
+
+    skip_vision_encoder: bool = False
 
     # Embedding models with an audio tower (EmbeddingGemma 2): load it so
     # /v1/embeddings accepts items[].audio. Off by default because the tower is
@@ -955,11 +1007,14 @@ class ModelSettingsManager:
             models_data = data.get("models", {})
             self._settings = {}
             ui_default_depth = isinstance(version, int) and version < 3
+            dflash_ui_values = isinstance(version, int) and version < 4
 
             for model_id, model_data in models_data.items():
                 model_data = rename_legacy_fields(model_data)
                 if ui_default_depth:
                     _drop_ui_default_mtp_depth(model_data)
+                if dflash_ui_values:
+                    _drop_dflash_ui_values(model_data)
                 # Settings saved before the vlm_mtp exclusivity rule may
                 # combine vlm_mtp_enabled with processor-backed settings;
                 # __post_init__ would raise and the except below would drop
@@ -1220,6 +1275,14 @@ class ModelSettingsManager:
                 for model_id, settings in self._settings.items()
             }
 
+    def get_model_id_for_alias(self, alias: str) -> Optional[str]:
+        """Return the model ID whose ``model_alias`` is ``alias``, if any."""
+        with self._lock:
+            for model_id, settings in self._settings.items():
+                if settings.model_alias and settings.model_alias == alias:
+                    return model_id
+            return None
+
     # ==================== Profiles ====================
 
     def _load_profiles(self) -> None:
@@ -1236,6 +1299,7 @@ class ModelSettingsManager:
                 )
             self._profiles = data.get("profiles", {}) or {}
             ui_default_depth = isinstance(version, int) and version < 2
+            dflash_ui_values = isinstance(version, int) and version < 3
             # Migration: strip ttl_seconds from existing profile settings and
             # add api_name for exposed-model IDs without changing internal keys.
             changed = False
@@ -1255,6 +1319,8 @@ class ModelSettingsManager:
                         model_changed = True
                     if settings and ui_default_depth:
                         changed |= _drop_ui_default_mtp_depth(settings)
+                    if settings and dflash_ui_values:
+                        changed |= _drop_dflash_ui_values(settings)
                     if settings and settings.keys() & RENAMED_FIELDS.keys():
                         profile["settings"] = settings = rename_legacy_fields(settings)
                         changed = True
@@ -1903,6 +1969,7 @@ class ModelSettingsManager:
                 )
             self._templates = data.get("templates", {}) or {}
             ui_default_depth = isinstance(version, int) and version < 2
+            dflash_ui_values = isinstance(version, int) and version < 3
             # Migration: strip ttl_seconds from existing template settings
             for name, template in self._templates.items():
                 settings = template.get("settings")
@@ -1910,6 +1977,8 @@ class ModelSettingsManager:
                     del settings["ttl_seconds"]
                 if settings and ui_default_depth:
                     _drop_ui_default_mtp_depth(settings)
+                if settings and dflash_ui_values:
+                    _drop_dflash_ui_values(settings)
         except Exception as e:
             logger.error(f"Failed to load templates file: {e}")
             self._templates = {}
@@ -2097,6 +2166,12 @@ def merge_chat_template_request_kwargs(
             merged["preserve_thinking"] = settings.preserve_thinking
 
     if request_ct_kwargs:
+        if "chat_template" in request_ct_kwargs:
+            raise InvalidRequestError(
+                "chat_template_kwargs cannot set chat_template; the model's chat "
+                "template is always used.",
+                field="chat_template_kwargs",
+            )
         for key, value in request_ct_kwargs.items():
             if key not in forced_keys:
                 merged[key] = value

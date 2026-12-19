@@ -458,7 +458,9 @@ def test_prefill_tail_reuse_matches_cold_forward(
         scheduler.shutdown()
 
 
-def _chunked_scheduler_rig(mock_tokenizer, tmp_path, kind, hot_cache_bytes=0):
+def _chunked_scheduler_rig(
+    mock_tokenizer, tmp_path, kind, split=False, hot_cache_bytes=0
+):
     """A chunked-prefill scheduler over a tiny model and a real paged SSD cache."""
     mx.random.seed(7)
     if kind == "gdn":
@@ -484,6 +486,7 @@ def _chunked_scheduler_rig(mock_tokenizer, tmp_path, kind, hot_cache_bytes=0):
             paged_cache_block_size=4,
             prefill_step_size=4,
             chunked_prefill=True,
+            gdn_ssd_split_enabled=split,
             hot_cache_max_size=hot_cache_bytes,
         ),
     )
@@ -498,10 +501,14 @@ def _chunked_scheduler_rig(mock_tokenizer, tmp_path, kind, hot_cache_bytes=0):
         expected_num_layers=len(layer_types),
         expected_block_size=4,
         expected_layer_cache_types=layer_types,
+        gdn_ssd_split_enabled=split,
     )
     boundary = BoundarySnapshotSSDStore(tmp_path / "cache")
     prefix = BlockAwarePrefixCache(
-        model=model, paged_cache_manager=paged, paged_ssd_cache_manager=ssd
+        model=model,
+        paged_cache_manager=paged,
+        paged_ssd_cache_manager=ssd,
+        gdn_ssd_split_enabled=split,
     )
     prefix.set_gdn_checkpoint_loader(boundary.load_file)
     scheduler.paged_cache_manager = paged
@@ -702,6 +709,55 @@ def test_memory_requeue_resumes_decode_from_stored_prefix(
 
 
 @pytest.mark.parametrize("kind", ["gdn", "rotating"])
+def test_memory_requeue_stops_the_store_of_an_aborted_request(
+    mock_tokenizer, tmp_path, kind, monkeypatch
+):
+    model, scheduler, prefix = _chunked_scheduler_rig(mock_tokenizer, tmp_path, kind)
+    requests = {
+        rid: Request(
+            request_id=rid,
+            prompt=list(range(start, start + 20)),
+            sampling_params=SamplingParams(max_tokens=12, temperature=0),
+        )
+        for rid, start in (("a", 3), ("b", 4))
+    }
+    real_store = BlockAwarePrefixCache.store_cache
+    checks = []
+
+    def store(self, store_id, *args, should_stop=None, **kwargs):
+        if should_stop is None:
+            return real_store(self, store_id, *args, **kwargs)
+
+        def stop():
+            if store_id.startswith("a#"):
+                checks.append(store_id)
+                if len(checks) == 3:
+                    scheduler.abort_request("a")
+            return should_stop()
+
+        return real_store(self, store_id, *args, should_stop=stop, **kwargs)
+
+    monkeypatch.setattr(BlockAwarePrefixCache, "store_cache", store)
+    try:
+        for request in requests.values():
+            scheduler.add_request(request)
+        for _ in range(100):
+            scheduler.step()
+            if all(len(r.output_token_ids) >= 5 for r in requests.values()):
+                break
+        assert scheduler.request_memory_requeue() == 2
+        scheduler.step()
+        a = requests["a"].prompt_token_ids
+        b = requests["b"].prompt_token_ids
+        _assert_restored_matches_cold(model, scheduler, prefix, a, 8)
+        _assert_restored_matches_cold(
+            model, scheduler, prefix, b, (len(b) - 1) // 4 * 4
+        )
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("kind", ["gdn", "rotating"])
 def test_client_cancel_keeps_computed_prefix(mock_tokenizer, tmp_path, kind):
     """A client cancel stores a decoding row's prompt and a chunked prefill's
     progress for a resend; a cancel under memory pressure stores nothing."""
@@ -819,8 +875,9 @@ def test_client_cancel_keeps_external_prefill_progress(
         scheduler.shutdown()
 
 
+@pytest.mark.parametrize("bypass", [False, True])
 def test_cold_ssd_prefix_is_read_before_its_request_is_admitted(
-    mock_tokenizer, tmp_path, monkeypatch
+    mock_tokenizer, tmp_path, monkeypatch, bypass
 ):
     model, scheduler, prefix = _chunked_scheduler_rig(mock_tokenizer, tmp_path, "gdn")
     monkeypatch.setattr(Scheduler, "_SSD_PREFETCH_MIN_BYTES", 1)
@@ -845,8 +902,9 @@ def test_cold_ssd_prefix_is_read_before_its_request_is_admitted(
         )
         other = Request(
             request_id="other",
-            prompt=[40, 41, 42, 43, 44],
+            prompt=cached.prompt if bypass else [40, 41, 42, 43, 44],
             sampling_params=SamplingParams(max_tokens=2, temperature=0),
+            bypass_prefix_cache=bypass,
         )
         scheduler.add_request(cached)
         scheduler.add_request(other)
@@ -855,6 +913,7 @@ def test_cold_ssd_prefix_is_read_before_its_request_is_admitted(
             if other.is_finished():
                 break
         assert other.num_output_tokens == 2
+        assert other.cached_tokens == 0
         assert [request.request_id for request in scheduler.waiting] == ["cached"]
 
         release.set()
@@ -867,6 +926,114 @@ def test_cold_ssd_prefix_is_read_before_its_request_is_admitted(
         assert cached.num_output_tokens == 2
     finally:
         release.set()
+        scheduler.shutdown()
+
+
+def test_waiter_restores_prefix_published_by_live_prefill(mock_tokenizer, tmp_path):
+    model, scheduler, prefix = _chunked_scheduler_rig(
+        mock_tokenizer, tmp_path, "gdn", split=True
+    )
+    prompt = list(range(3, 13))
+    producer, waiter = (
+        Request(
+            request_id=rid,
+            prompt=list(prompt),
+            sampling_params=SamplingParams(max_tokens=2, temperature=0),
+        )
+        for rid in ("producer", "waiter")
+    )
+    try:
+        scheduler.add_request(producer)
+        scheduler.add_request(waiter)
+        producer.generation_prompt_start = 8
+        producer.system_prefix_end = 6
+        for _ in range(50):
+            scheduler.step()
+            if waiter.request_id in scheduler._prefix_cache_prepared:
+                break
+        assert waiter.cached_tokens == 8
+        assert producer.request_id in scheduler.running
+        _assert_restored_matches_cold(model, scheduler, prefix, prompt, 8)
+
+        for _ in range(50):
+            scheduler.step()
+            if not scheduler.requests:
+                break
+        for future in list(scheduler._inflight_store_futures.values()):
+            future.result(timeout=30)
+        scheduler._drain_pending_async_removes()
+        _assert_restored_matches_cold(
+            model, scheduler, prefix, prompt[:6] + [30, 31, 29], 6
+        )
+    finally:
+        scheduler.shutdown()
+
+
+def _admit_live_prefix_request(scheduler, rid, tokens, **options):
+    request = Request(
+        request_id=rid,
+        prompt=tokens,
+        sampling_params=SamplingParams(max_tokens=8),
+        **options,
+    )
+    scheduler.add_request(request)
+    scheduler._schedule_waiting()
+    return request.cached_tokens
+
+
+def test_live_prefix_extends_after_partial_store(mock_tokenizer, tmp_path):
+    _, scheduler, _ = _chunked_scheduler_rig(
+        mock_tokenizer, tmp_path, "gdn", split=True
+    )
+    scheduler.config.chunked_prefill = False
+    pool = scheduler.paged_cache_manager
+    prompt = list(range(3, 13))
+    try:
+        _admit_live_prefix_request(scheduler, "producer", prompt)
+        held = pool.get_new_blocks(pool.free_blocks - 1)
+        first = _admit_live_prefix_request(
+            scheduler, "first", prompt, skip_cache_store=True
+        )
+        assert first == 4
+        for block in held:
+            pool.free_block(block.block_id)
+        assert _admit_live_prefix_request(scheduler, "second", prompt) == 8
+    finally:
+        scheduler.shutdown()
+
+
+def test_ready_prefix_used_during_turboquant_prefill(mock_tokenizer, tmp_path):
+    _, scheduler, _ = _chunked_scheduler_rig(mock_tokenizer, tmp_path, "gdn")
+    apply_turboquant_attention_patch()
+    scheduler._turboquant_kv_bits = 4.0
+    scheduler.refresh_ssd_layer_signature()
+    common = list(range(3, 15))
+    try:
+        _admit_live_prefix_request(scheduler, "long", common + [5] * 56)
+        _admit_live_prefix_request(scheduler, "ready", common[:8] + [22])
+        scheduler._advance_chunked_prefills([], [])
+        assert _admit_live_prefix_request(scheduler, "waiter", common + [25]) == 8
+    finally:
+        scheduler.shutdown()
+
+
+def test_skip_cache_store_writes_no_boundary_snapshots(mock_tokenizer, tmp_path):
+    _, scheduler, _ = _chunked_scheduler_rig(mock_tokenizer, tmp_path, "rotating")
+    request = Request(
+        request_id="no-store",
+        prompt=list(range(3, 10)),
+        sampling_params=SamplingParams(max_tokens=3, temperature=0),
+        skip_cache_store=True,
+    )
+    try:
+        scheduler.add_request(request)
+        for _ in range(50):
+            scheduler.step()
+            if request.request_id not in scheduler.requests:
+                break
+        assert request.num_output_tokens == 3
+        assert scheduler._boundary_snapshot_diagnostics.snapshot()["captures"] == 0
+    finally:
         scheduler.shutdown()
 
 
@@ -1721,6 +1888,71 @@ def test_restore_paused_while_building_or_ready_leaves_the_request_as_it_was(
         assert other.num_output_tokens == 48
     finally:
         scheduler.shutdown()
+
+
+def test_deepseek_restore_runs_in_one_go_with_its_replay_arguments(
+    mock_tokenizer, tmp_path, monkeypatch
+):
+    blocks = 6
+    scheduler, probe, document, pieces = _pieces_rig(
+        mock_tokenizer, tmp_path, monkeypatch, blocks
+    )
+    monkeypatch.setattr(Scheduler, "_RESTORE_BLOCKS_PER_STEP", 2)
+    monkeypatch.setattr(Scheduler, "_RESTORE_STEP_SECONDS", 10**6)
+    calls = []
+    reconstruct = BlockAwarePrefixCache.reconstruct_cache
+
+    def recording(self, block_table, promote_to_hot_cache=True, **kwargs):
+        calls.append(sorted(kwargs))
+        return reconstruct(self, block_table, promote_to_hot_cache, **kwargs)
+
+    monkeypatch.setattr(BlockAwarePrefixCache, "reconstruct_cache", recording)
+    try:
+        other = _start_decoding_row(scheduler, "other", 20)
+        # Its replay guard can pause or reject the request, which only
+        # admission handles.
+        scheduler.model.model_type = "deepseek_v41"
+        cached = _cached_request(document, blocks, "cached")
+        spread = _restore_in_pieces(scheduler, probe, pieces, cached, other)
+    finally:
+        scheduler.shutdown()
+    assert cached.cached_tokens == 4 * blocks
+    assert len(set(spread.loads)) == 1
+    assert calls == [["prompt_tokens", "replay_guard"]]
+
+
+def test_restore_under_way_skips_the_live_prefix_wait_and_publish(
+    mock_tokenizer, tmp_path, monkeypatch
+):
+    blocks = 6
+    scheduler, probe, document, pieces = _pieces_rig(
+        mock_tokenizer, tmp_path, monkeypatch, blocks
+    )
+    monkeypatch.setattr(Scheduler, "_RESTORE_BLOCKS_PER_STEP", 2)
+    monkeypatch.setattr(Scheduler, "_RESTORE_STEP_SECONDS", 10**6)
+    # A live prefill that could share a longer prefix with the waiting head
+    # while its restore is under way; the restore has done its lookup.
+    monkeypatch.setattr(
+        Scheduler,
+        "_should_defer_for_live_prefix",
+        lambda self, request: request.request_id in self._chunked_restores,
+    )
+    published = []
+    monkeypatch.setattr(
+        Scheduler,
+        "_publish_live_prefix",
+        lambda self, waiter: published.append(waiter.request_id),
+    )
+    try:
+        other = _start_decoding_row(scheduler, "other", 20)
+        cached = _cached_request(document, blocks, "cached")
+        spread = _restore_in_pieces(scheduler, probe, pieces, cached, other)
+    finally:
+        scheduler.shutdown()
+    assert cached.cached_tokens == 4 * blocks
+    assert len(set(spread.loads)) == 3
+    # Once, before the lookup, as for any admission.
+    assert published.count("cached") == 1
 
 
 def test_restored_request_is_admitted_on_a_step_after_its_last_piece(
