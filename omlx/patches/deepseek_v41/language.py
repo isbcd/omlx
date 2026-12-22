@@ -2162,6 +2162,12 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 raise ValueError("DeepSeek V4.1 cache offsets diverged across layers")
             ids = input_ids[row : row + 1, begin:end]
             image_mask = ids == c.image_token_id if inputs_embeds is not None else None
+            if image_mask is not None and not np.asarray(image_mask).any():
+                # No image token in this chunk: run it as the text it is, so an
+                # image prompt's other chunks also stop at the midpoint. Chunks
+                # that hold image tokens never do: a skipped span may later be
+                # replayed from its token ids alone.
+                image_mask = None
             h = (
                 self.embed(ids)
                 if inputs_embeds is None

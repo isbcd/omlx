@@ -325,6 +325,83 @@ def test_ced_rebuilds_only_the_missing_block(tmp_path, monkeypatch, split):
         ssd.close()
 
 
+@pytest.mark.parametrize(
+    "image_at",
+    [(3, 4), (23, 24), (26, 27), (40, 41), (47, 48), (60, 61), (71,)],
+    ids=lambda value: "-".join(map(str, value)),
+)
+def test_image_prompt_restored_from_ssd_matches_a_fresh_read(tmp_path, image_at):
+    """A block restored without its decoder tail is read again from its token
+    ids, which would lose an image. Blocks that hold image tokens must not be
+    stored that way; the others may."""
+    apply_patch()
+    mx.random.seed(18)
+    image = 61
+    model = LanguageModel(tiny_ced(vision_n_layers=1, image_token_id=image))
+    paged = PagedCacheManager(block_size=24, max_blocks=64, initial_blocks=64)
+    ssd = PagedSSDCacheManager(
+        cache_dir=tmp_path, max_size_bytes=1024**2, hot_cache_max_bytes=0
+    )
+    prefix = BlockAwarePrefixCache(model, paged, paged_ssd_cache_manager=ssd)
+    tokens = [3 + i % 40 for i in range(72)]
+    for position in image_at:
+        tokens[position] = image
+    features = mx.random.normal((1, 72, 32), key=mx.random.key(5))
+    embeds = mx.where(
+        (mx.array([tokens]) == image)[..., None],
+        features.astype(mx.bfloat16),
+        model.embed(mx.array([tokens])),
+    )
+    scheduler = Scheduler.__new__(Scheduler)
+
+    def advance(state, start):
+        model._omlx_prefill(
+            mx.array([tokens[start : start + 12]]),
+            cache=state,
+            inputs_embeds=embeds[:, start : start + 12],
+            next_prefill_tokens=12,
+        )
+
+    def finish(state):
+        model._omlx_prefill(mx.array([[6] * 5]), cache=state)
+        return model(mx.array([[41]]), cache=state)
+
+    try:
+        cache, snapshots, replayed = model.make_cache(), {}, set()
+        for start in range(0, 72, 12):
+            advance(cache, start)
+            end = start + 12
+            if end % 24 == 0:
+                raw, cfg = scheduler._extract_snapshot_cache_states(cache)
+                snapshots[end] = compact_snapshot(raw, end, 24)
+                if tuple(snapshots[end][3]["meta_state"][:2]) == ("deepseek_v41", "5"):
+                    replayed.add(end)
+        with_image = {(position // 24 + 1) * 24 for position in image_at}
+        assert replayed == {24, 48, 72} - with_image
+        prefix.store_cache(
+            "source",
+            tokens,
+            snapshots[72],
+            model_cache_config=cfg,
+            boundary_snapshots=snapshots,
+            hot_cache_write_back=False,
+        )
+        _wait_empty(lambda: ssd._pending_write_hashes)
+        for n in (24, 48, 72):
+            ids = tokens[:n] + [6] * 5 + [41]
+            table, _ = prefix.fetch_cache(str(n), ids)
+            assert table.num_tokens == n
+            restored = prefix.reconstruct_cache(
+                table, prompt_tokens=ids, replay_guard=lambda step, offset: None
+            )
+            fresh = model.make_cache()
+            for start in range(0, n, 12):
+                advance(fresh, start)
+            np.testing.assert_array_equal(finish(restored), finish(fresh))
+    finally:
+        ssd.close()
+
+
 def test_in_memory_boundary_compacts_and_rejects_corrupt_record():
     from omlx.scheduler import _compact_boundary_snapshot_value
 

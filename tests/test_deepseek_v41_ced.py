@@ -150,6 +150,100 @@ def test_ced_pending_text_after_cached_prefix(image):
     np.testing.assert_array_equal(run(True), run(False))
 
 
+IMAGE = 61
+_IMAGE_SPANS = {
+    "none": (),
+    "first chunk": (1, 2, 3),
+    "middle chunk": (16, 17, 18),
+    "across chunks": (12, 13, 14, 15),
+    "chunk ends": (13, 14, 27),
+    "last chunk": (36, 37),
+}
+
+
+def image_prompt(span, **config):
+    """An image prompt: text ids embed as themselves, image tokens do not."""
+    model = make_model(vision_n_layers=1, image_token_id=IMAGE, **config).language_model
+    for layer in model.layers:
+        # Image tokens route by their own bias; make losing the mask visible.
+        layer.ffn.gate.bias_vl = layer.ffn.gate.bias[::-1] + 1.0
+    ids = [3 + (7 * i) % 50 for i in range(40)]
+    for position in span:
+        ids[position] = IMAGE
+    ids = mx.array([ids])
+    features = mx.random.normal((1, 40, 32), key=mx.random.key(5))
+    mask = (ids == IMAGE)[..., None]
+    embeds = mx.where(mask, features.astype(mx.bfloat16), model.embed(ids))
+    return model, ids, embeds
+
+
+def read_prompt(model, ids, embeds, sizes, announce=True):
+    cache, start, skipped = model.make_cache(), 0, []
+    for k, n in enumerate(sizes):
+        model._omlx_prefill(
+            ids[:, start : start + n],
+            cache=cache,
+            inputs_embeds=embeds[:, start : start + n],
+            next_prefill_tokens=(sizes + [0])[k + 1] if announce else 0,
+        )
+        skipped.append(cache[3].has_pending())
+        start += n
+    return cache, skipped
+
+
+@pytest.mark.parametrize("sizes", [[7, 7, 7, 7, 7, 4], [14, 14, 11], [5, 9, 3, 13, 9]])
+@pytest.mark.parametrize("span", _IMAGE_SPANS.values(), ids=_IMAGE_SPANS)
+def test_image_prompt_skips_only_image_free_chunks(span, sizes):
+    """Chunks without image tokens stop at the midpoint, those with them never
+    do, and every cache slot and later output equals running the decoder."""
+    model, ids, embeds = image_prompt(span)
+    cache, skipped = read_prompt(model, ids, embeds, sizes)
+    baseline, never = read_prompt(model, ids, embeds, sizes, announce=False)
+    ends = np.cumsum(sizes)
+    held = [
+        n > 4 and k < len(sizes) - 1 and sizes[k + 1] > 4
+        and not any(end - n <= position < end for position in span)
+        for k, (n, end) in enumerate(zip(sizes, ends))
+    ]
+    assert skipped == held and not any(never)
+    for token in (30, 44):
+        np.testing.assert_array_equal(
+            model(mx.array([[token]]), cache=cache),
+            model(mx.array([[token]]), cache=baseline),
+        )
+    for a, b in zip(cache, baseline):
+        assert len(a.cache) == len(b.cache) == 7
+        for x, y in zip(a.cache, b.cache):
+            np.testing.assert_array_equal(x, y)
+
+
+def test_image_tokens_matter_in_the_skipping_check():
+    """Control: the same ids read without the image features give other output."""
+    model, ids, embeds = image_prompt((16, 17, 18))
+    sizes = [7, 7, 7, 7, 7, 4]
+    cache, _ = read_prompt(model, ids, embeds, sizes)
+    text, _ = read_prompt(model, ids, model.embed(ids), sizes)
+    token = mx.array([[30]])
+    assert not mx.array_equal(model(token, cache=cache), model(token, cache=text))
+
+
+@pytest.mark.parametrize("span", _IMAGE_SPANS.values(), ids=_IMAGE_SPANS)
+def test_image_prompt_skipping_keeps_dspark_priming(span):
+    model, ids, embeds = image_prompt(span, mtp=True, targets=(4, 5))
+    runs = []
+    for announce in (True, False):
+        cache, _ = read_prompt(model, ids, embeds, [7, 7, 7, 7, 7, 4], announce)
+        context = model._omlx_mtp_prime_ctx
+        keys = [np.asarray(c.keys.astype(mx.float32)) for c in context.caches]
+        logits = np.asarray(model(mx.array([[30]]), cache=cache))
+        runs.append((context.expected_target_offset, keys, logits))
+    (offset, keys, logits), (expected_offset, expected_keys, expected) = runs
+    assert offset == expected_offset
+    for a, b in zip(keys, expected_keys):
+        np.testing.assert_array_equal(a, b)
+    np.testing.assert_array_equal(logits, expected)
+
+
 @pytest.mark.parametrize("follow", [7, 2])
 def test_skipped_decoder_tail_keeps_dspark_priming(follow):
     """With every DSpark target after the midpoint, a skipped chunk captures
