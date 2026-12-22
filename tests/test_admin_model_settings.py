@@ -181,6 +181,7 @@ async def test_rejected_type_override_leaves_the_pool_entry_type():
     assert (entry.model_type, entry.engine_type) == ("llm", "batched")
 
 
+@pytest.mark.asyncio
 async def test_lora_merge_is_saved_and_reloads_only_with_an_adapter():
     pool, _ = _failed_pool()
     settings = ModelSettings(lora_adapter="/a")

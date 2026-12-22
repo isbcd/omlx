@@ -1551,8 +1551,9 @@ class EnginePool:
             add("vlm_mtp_draft_block_size", data.get("vlm_mtp_draft_block_size"))
 
         add("lora_adapter", lora_adapters or data.get("lora_adapter") or None)
-        if has_value("lora_adapter"):
-            # A merged and a wrapped adapter leave different weights behind.
+        if has_value("lora_adapter") and not lora_adapters:
+            # A merged and a wrapped adapter leave different weights behind. An
+            # adapter set is always wrapped (merged adapters never join one).
             add("lora_merge", bool(data.get("lora_merge", False)))
 
         loopcd_active = bool(data.get("loopcd_enabled", False))
@@ -1596,7 +1597,11 @@ class EnginePool:
         def key(member: ModelSettings) -> tuple:
             signature = self._engine_runtime_signature(model_id, member)
             return (
-                tuple(item for item in signature if item[0] != "lora_adapter"),
+                tuple(
+                    item
+                    for item in signature
+                    if item[0] not in ("lora_adapter", "lora_merge")
+                ),
                 lora_adapter_conflict(member.to_dict()),
             )
 
