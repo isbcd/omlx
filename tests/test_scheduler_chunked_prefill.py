@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import mlx.core as mx
+import mlx.nn as nn
 import pytest
 from mlx_lm.models import qwen3_5_moe
 from mlx_lm.models.cache import make_prompt_cache
@@ -2150,8 +2151,8 @@ def test_packed_rows_reject_unregistered_cache_access():
     assert rows.offset == 0 and rows.left_padding is None
 
 
-def _make_packed_scheduler(step_size: int = 16):
-    model = _tiny_vlm_adapter(_tiny_qwen3_5)
+def _make_packed_scheduler(step_size: int = 16, builder=None):
+    model = _tiny_vlm_adapter(builder or _tiny_qwen3_5)
     tokenizer = MagicMock()
     tokenizer.eos_token_id = 2
     scheduler = Scheduler(
@@ -2810,18 +2811,37 @@ def test_a_guard_pause_before_the_generation_prompt_keeps_the_pack(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def _resumable_vlm_model(model, *, model_type="deepseek_v41", rope=None, prefix=0):
-    model.model_type = model_type
-    # rope: None leaves no _rope_deltas; "cleared" is what
-    # clear_vlm_position_state leaves before every text prefill; "set" is
-    # mRoPE state in use.
-    model._language_model = {
-        None: SimpleNamespace(),
-        "cleared": SimpleNamespace(_rope_deltas=None),
-        "set": SimpleNamespace(_rope_deltas=mx.array([3])),
-    }[rope]
-    model.minimum_prefill_prefix = lambda tokens: prefix
-    return model
+class _StubVLM(nn.Module):
+    """What VLMModelAdapter reads from a VLM; the adapter itself is the real one."""
+
+    def __init__(self, model_type: str, rope_scaling: dict | None = None):
+        super().__init__()
+        self.language_model = nn.Module()
+        self.config = SimpleNamespace(
+            model_type=model_type,
+            text_config=SimpleNamespace(rope_scaling=rope_scaling),
+        )
+
+
+_MROPE = {"mrope_section": [16, 24, 24]}
+
+
+def _use_vlm_adapter(sched, *, model_type="deepseek_v41", rope_scaling=None):
+    sched.model = VLMModelAdapter(_StubVLM(model_type, rope_scaling))
+    return sched.model
+
+
+def _text_traffic(sched, monkeypatch, history: str) -> None:
+    """Leave the adapter as earlier requests do, through the scheduler's own code."""
+    monkeypatch.setattr(scheduler_module, "make_prompt_cache", lambda model: [])
+    if history == "none":
+        return
+    request = _make_request("earlier", n_tokens=6)
+    # A prefix-cache hit makes the scheduler write zeros into _rope_deltas.
+    request.cached_tokens = 4 if history == "cached text" else 0
+    sched._begin_prefill(request, [4, 5], [])
+    if history == "finished":
+        sched.model.clear_vlm_position_state()
 
 
 def _vlm_request(request_id: str, n_tokens: int, hidden: int = 2) -> Request:
@@ -2833,45 +2853,69 @@ def _vlm_request(request_id: str, n_tokens: int, hidden: int = 2) -> Request:
     return req
 
 
+_HISTORIES = ("none", "text", "cached text", "finished")
+
+
+@pytest.mark.parametrize("history", _HISTORIES)
+def test_vlm_prefill_is_resumable_whatever_ran_before(monkeypatch, history):
+    """Eligibility is a fact about the model and the prompt. Earlier requests
+    leave None or zeros in _rope_deltas, and neither may change the answer."""
+    sched = _make_scheduler(chunked_prefill=False)
+    _use_vlm_adapter(sched)
+    _text_traffic(sched, monkeypatch, history)
+    embeds = (mx.zeros((1, 9, 2)), {}, 0)
+    assert Scheduler._vlm_prefill_resumable(sched, list(range(9)), embeds)
+    # Text prompts keep their own path.
+    assert not Scheduler._vlm_prefill_resumable(sched, list(range(9)), None)
+
+
+@pytest.mark.parametrize("history", _HISTORIES)
 @pytest.mark.parametrize(
-    "model_type, rope, prefix, embeds, resumable",
+    "model_type, rope_scaling, prefix",
     [
-        ("deepseek_v41", None, 0, True, True),
-        # After any text request the adapter has cleared the state to None.
-        ("deepseek_v41", "cleared", 0, True, True),
-        # Text prompts keep their own path.
-        ("deepseek_v41", None, 0, False, False),
         # Other VLMs stay on the one-call loop.
-        ("qwen3_5", None, 0, True, False),
-        # Process-wide mRoPE state could be replaced between chunks.
-        ("deepseek_v41", "set", 0, True, False),
+        ("qwen3_5", None, 0),
+        # An mRoPE model reads position state another request could replace.
+        ("deepseek_v41", _MROPE, 0),
         # An atomic image prefix cannot be split across steps.
-        ("deepseek_v41", None, 7, True, False),
+        ("deepseek_v41", None, 7),
     ],
 )
-def test_vlm_prefill_resumable_rules(model_type, rope, prefix, embeds, resumable):
+def test_vlm_prefill_not_resumable(
+    monkeypatch, history, model_type, rope_scaling, prefix
+):
     sched = _make_scheduler(chunked_prefill=False)
-    _resumable_vlm_model(sched.model, model_type=model_type, rope=rope, prefix=prefix)
-    vlm_embeds = (mx.zeros((1, 9, 2)), {}, 0) if embeds else None
-    assert (
-        Scheduler._vlm_prefill_resumable(sched, list(range(9)), vlm_embeds)
-        is resumable
+    _use_vlm_adapter(sched, model_type=model_type, rope_scaling=rope_scaling)
+    monkeypatch.setattr(
+        VLMModelAdapter, "minimum_prefill_prefix", lambda self, tokens: prefix
     )
+    _text_traffic(sched, monkeypatch, history)
+    embeds = (mx.zeros((1, 9, 2)), {}, 0)
+    assert not Scheduler._vlm_prefill_resumable(sched, list(range(9)), embeds)
 
 
+@pytest.mark.parametrize("history", _HISTORIES)
 @pytest.mark.parametrize(
-    "model_type, resumed",
-    [("deepseek_v41", True), ("qwen3_5", False)],
+    "model_type, chunked, contended, resumed",
+    [
+        ("deepseek_v41", False, True, True),
+        ("qwen3_5", False, True, False),
+        # Alone, the prompt runs in one go unless chunked prefill is on.
+        ("deepseek_v41", False, False, False),
+        ("deepseek_v41", True, False, True),
+    ],
 )
-def test_long_vlm_prompt_yields_to_running_decode(monkeypatch, model_type, resumed):
-    """Under decode contention a long DeepSeek V4.1 image prompt goes to the
-    resumable path, so decode runs between its chunks. Without this, the
-    one-call external loop holds the step until the whole prompt is done."""
-    sched = _make_scheduler(chunked_prefill=False, step_size=4)
-    # As at runtime after any text request (clear_vlm_position_state).
-    _resumable_vlm_model(sched.model, model_type=model_type, rope="cleared")
+def test_long_vlm_prompt_yields_between_chunks(
+    monkeypatch, history, model_type, chunked, contended, resumed
+):
+    """A long DeepSeek V4.1 image prompt goes to the resumable path, so other
+    requests run between its chunks. Without this, the one-call external loop
+    holds the step until the whole prompt is done."""
+    sched = _make_scheduler(chunked_prefill=chunked, step_size=4)
+    _use_vlm_adapter(sched, model_type=model_type)
+    _text_traffic(sched, monkeypatch, history)
     monkeypatch.setattr(Scheduler, "_packed_prefill_ready", lambda self: False)
-    monkeypatch.setattr(Scheduler, "_decode_contention", lambda self: True)
+    monkeypatch.setattr(Scheduler, "_decode_contention", lambda self: contended)
     monkeypatch.setattr(sched, "_prefill_step_size_for_progress", lambda *args: 4)
     req = _vlm_request("image", n_tokens=12)
     sched.add_request(req)
@@ -2899,7 +2943,11 @@ def test_long_vlm_prompt_yields_to_running_decode(monkeypatch, model_type, resum
 
 def test_begin_prefill_slices_vlm_embeds_past_the_cached_prefix(monkeypatch):
     sched = _make_scheduler(chunked_prefill=True)
-    _resumable_vlm_model(sched.model)
+    cleared = []
+    _use_vlm_adapter(sched)
+    monkeypatch.setattr(
+        VLMModelAdapter, "clear_vlm_position_state", lambda self: cleared.append(1)
+    )
     monkeypatch.setattr(scheduler_module, "make_prompt_cache", lambda model: [])
     req = _vlm_request("image", n_tokens=10)
     tokens = list(range(3, 10))
@@ -2909,12 +2957,12 @@ def test_begin_prefill_slices_vlm_embeds_past_the_cached_prefix(monkeypatch):
     assert state.embeds.shape == (1, 7, 2)
     assert mx.array_equal(state.embeds, req.vlm_inputs_embeds[:, 3:]).item()
     # A VLM prefill must not clear the adapter's VLM position state.
-    sched.model.clear_vlm_position_state.assert_not_called()
+    assert cleared == []
 
 
 def test_vlm_chunks_feed_embeddings_aligned_with_their_tokens(monkeypatch):
     sched = _make_scheduler(chunked_prefill=True)
-    model = _resumable_vlm_model(sched.model)
+    model = sched.model
     calls = []
 
     def prefill(input_ids, cache=None, next_prefill_tokens=0, **kwargs):
@@ -2964,3 +3012,97 @@ def test_vlm_prefill_rows_are_never_packed(head_vlm, companion_vlm, rows):
         companion.embeds = mx.zeros((1, 6, 1))
     plans = scheduler._plan_prefill_rows(head, [companion_request])
     assert len(plans) == rows
+
+
+@pytest.mark.parametrize("cached", [0, 8])
+def test_resumable_vlm_prefill_builds_the_one_call_cache(cached):
+    """With the same chunk boundaries, an image prompt read across steps, with
+    other requests' forwards in between, leaves bit for bit the same cache."""
+    scheduler = _make_packed_scheduler(step_size=8, builder=_tiny_deepseek_v41)
+    model = scheduler.model
+    tokens = [3 + (7 * index) % 50 for index in range(45)]
+    # Image features: not what the token ids would embed to.
+    embeds = mx.random.normal((1, len(tokens), 32), key=mx.random.key(3))
+
+    def prefix():
+        if not cached:
+            return None
+        cache = make_prompt_cache(model)
+        model(mx.array([tokens[:cached]]), inputs_embeds=embeds[:, :cached], cache=cache)
+        mx.eval([c.state for c in cache])
+        return cache
+
+    def request(name):
+        req = _make_request(name, n_tokens=len(tokens))
+        req.prompt_token_ids = list(tokens)
+        req.cached_tokens = cached
+        scheduler.requests[name] = req
+        return req
+
+    vlm_embeds = (embeds, {}, cached)
+    expected, _ = scheduler._do_external_prefill(
+        request("one-call"), tokens[cached:], prefix(), vlm_embeds=vlm_embeds
+    )
+    state = scheduler._begin_prefill(
+        request("resumed"), tokens[cached:], prefix(), vlm_embeds=vlm_embeds
+    )
+    other, steps = make_prompt_cache(model), 1
+    while not scheduler._step_prefill_chunk(state):
+        steps += 1
+        model.clear_vlm_position_state()
+        _single_chunk(model, other, [5, 6, 7])
+    assert steps == -(-(len(tokens) - cached - 1) // 8)
+    _assert_same_cache(state.cache, expected)
+    # The features matter: the same ids read as text give another cache.
+    text = make_prompt_cache(model)
+    for start in range(0, len(tokens) - 1, 8):
+        _single_chunk(model, text, tokens[start : min(start + 8, len(tokens) - 1)])
+    with pytest.raises(AssertionError):
+        _assert_same_cache(text, expected)
+
+
+@pytest.mark.parametrize("order", [("image", "short"), ("short", "image")])
+def test_prefills_take_turns_while_an_image_prompt_is_in_flight(monkeypatch, order):
+    """An image prompt shares no forward, so without turns a short prompt behind
+    it waits until the whole image prompt has been read."""
+    scheduler = _make_packed_scheduler(step_size=128)
+    monkeypatch.setattr(Scheduler, "_contended_prefill_cap", lambda self: 128)
+    monkeypatch.setattr(Scheduler, "_prefill_gate_open", lambda self: True)
+    sizes = {"image": 2049, "short": 257}
+    states = {}
+    for request_id in order:
+        _, states[request_id] = _stage_prefill(scheduler, request_id, sizes[request_id])
+    states["image"].embeds = mx.zeros((1, sizes["image"] - 1, 1))
+    forwards = []
+
+    def run(plans):
+        # Only the order matters here: consume the tokens without a forward.
+        forwards.append([plan.state.request.request_id for plan in plans])
+        for plan in plans:
+            state = plan.state
+            state.tokens_remaining = state.tokens_remaining[:, plan.tokens :]
+            state.tokens_processed += plan.tokens
+        return [plan.state.tokens_remaining.shape[1] == 0 for plan in plans]
+
+    monkeypatch.setattr(scheduler, "_run_prefill_chunks", run)
+    done = []
+    while "short" not in done:
+        assert len(forwards) < 12, forwards
+        done += _advance(scheduler)[0]
+    # Two chunks finish the short prompt, on its second turn.
+    assert forwards == [[order[turn % 2]] for turn in range(len(forwards))]
+    assert forwards.count(["short"]) == 2
+    assert states["image"].tokens_processed < sizes["image"] - 1
+
+
+def test_text_prefills_keep_their_order_without_an_image_prompt(monkeypatch):
+    scheduler = _make_packed_scheduler(step_size=64)
+    scheduler._packed_min_row_tokens = 32
+    monkeypatch.setattr(Scheduler, "_contended_prefill_cap", lambda self: 64)
+    monkeypatch.setattr(Scheduler, "_packing_fits_contended_cap", lambda self: True)
+    monkeypatch.setattr(Scheduler, "_prefill_gate_open", lambda self: True)
+    for request_id in ("a", "b"):
+        _stage_prefill(scheduler, request_id, 513)
+    for _ in range(3):
+        _advance(scheduler)
+        assert [r.request_id for r in scheduler.prefilling] == ["a", "b"]

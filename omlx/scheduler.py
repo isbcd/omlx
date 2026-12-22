@@ -2051,10 +2051,10 @@ _HELPER_FIRST_CHUNK_HALVINGS = 2
 # prompts. The external loop already feeds their embeddings in ordinary
 # chunks; resuming between steps only changes when those chunks run, so a
 # long image prompt no longer stalls every running decode until it finishes.
-# A model qualifies when it keeps no process-wide position state that another
-# request could replace between chunks (mRoPE ``_rope_deltas``) and needs no
-# atomic image prefix (``minimum_prefill_prefix``); _vlm_prefill_resumable
-# checks both again per request. DeepSeek V4.1 meets both.
+# A model qualifies when it reads no process-wide position state that another
+# request could replace between chunks (mRoPE) and needs no atomic image prefix
+# (``minimum_prefill_prefix``); _vlm_prefill_resumable checks both again per
+# request. DeepSeek V4.1 meets both.
 _RESUMABLE_VLM_PREFILL_MODEL_TYPES = frozenset({"deepseek_v41"})
 # A helper chunk is only taken once it has arrived; the timeout guards a take
 # that finds the frame queue empty after all.
@@ -7422,10 +7422,9 @@ class Scheduler:
             not in _RESUMABLE_VLM_PREFILL_MODEL_TYPES
         ):
             return False
-        # clear_vlm_position_state leaves _rope_deltas set to None on every
-        # language model; only a value means mRoPE state is in use.
-        language_model = getattr(self.model, "_language_model", None)
-        if getattr(language_model, "_rope_deltas", None) is not None:
+        # Ask what the model is, never what _rope_deltas holds: the scheduler
+        # writes None or zeros into it for text prompts of every VLM.
+        if getattr(self.model, "_uses_mrope", False):
             return False
         prefix_hook = getattr(self.model, "minimum_prefill_prefix", None)
         if callable(prefix_hook):
@@ -8409,6 +8408,16 @@ class Scheduler:
         # Re-check each time: a later patch may replace a wrapped __call__.
         return install_packed_prefill(model)
 
+    def _any_unpackable_vlm_prefill(self, requests: "list[Request]") -> bool:
+        """Whether an in-flight prefill among *requests* feeds image embeddings."""
+        return any(
+            getattr(
+                self._prefill_states.get(request.request_id), "embeds", None
+            )
+            is not None
+            for request in requests
+        )
+
     def _packing_fits_contended_cap(self) -> bool:
         """Whether a contended chunk can hold the head and one more packable row."""
         cap = Scheduler._contended_prefill_cap(self)
@@ -8797,7 +8806,13 @@ class Scheduler:
                 # One forward per step after a pack or a contended chunk, so
                 # finished rows decode first. An uncontended lone head lets
                 # later prefills advance, as unpacked ones do.
-                still_prefilling.extend(pending_prefills[index + 1 :])
+                rest = pending_prefills[index + 1 :]
+                if Scheduler._any_unpackable_vlm_prefill(self, [request, *rest]):
+                    # An image prompt shares no forward, so prefills take turns;
+                    # otherwise short ones wait out its whole prefill.
+                    still_prefilling.extendleft(reversed(rest))
+                else:
+                    still_prefilling.extend(rest)
                 break
 
         self.prefilling = deque(
