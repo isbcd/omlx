@@ -7422,8 +7422,10 @@ class Scheduler:
             not in _RESUMABLE_VLM_PREFILL_MODEL_TYPES
         ):
             return False
+        # clear_vlm_position_state leaves _rope_deltas set to None on every
+        # language model; only a value means mRoPE state is in use.
         language_model = getattr(self.model, "_language_model", None)
-        if language_model is not None and hasattr(language_model, "_rope_deltas"):
+        if getattr(language_model, "_rope_deltas", None) is not None:
             return False
         prefix_hook = getattr(self.model, "minimum_prefill_prefix", None)
         if callable(prefix_hook):

@@ -2810,11 +2810,16 @@ def test_a_guard_pause_before_the_generation_prompt_keeps_the_pack(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def _resumable_vlm_model(model, *, model_type="deepseek_v41", rope=False, prefix=0):
+def _resumable_vlm_model(model, *, model_type="deepseek_v41", rope=None, prefix=0):
     model.model_type = model_type
-    model._language_model = (
-        SimpleNamespace(_rope_deltas=None) if rope else SimpleNamespace()
-    )
+    # rope: None leaves no _rope_deltas; "cleared" is what
+    # clear_vlm_position_state leaves before every text prefill; "set" is
+    # mRoPE state in use.
+    model._language_model = {
+        None: SimpleNamespace(),
+        "cleared": SimpleNamespace(_rope_deltas=None),
+        "set": SimpleNamespace(_rope_deltas=mx.array([3])),
+    }[rope]
     model.minimum_prefill_prefix = lambda tokens: prefix
     return model
 
@@ -2831,15 +2836,17 @@ def _vlm_request(request_id: str, n_tokens: int, hidden: int = 2) -> Request:
 @pytest.mark.parametrize(
     "model_type, rope, prefix, embeds, resumable",
     [
-        ("deepseek_v41", False, 0, True, True),
+        ("deepseek_v41", None, 0, True, True),
+        # After any text request the adapter has cleared the state to None.
+        ("deepseek_v41", "cleared", 0, True, True),
         # Text prompts keep their own path.
-        ("deepseek_v41", False, 0, False, False),
+        ("deepseek_v41", None, 0, False, False),
         # Other VLMs stay on the one-call loop.
-        ("qwen3_5", False, 0, True, False),
+        ("qwen3_5", None, 0, True, False),
         # Process-wide mRoPE state could be replaced between chunks.
-        ("deepseek_v41", True, 0, True, False),
+        ("deepseek_v41", "set", 0, True, False),
         # An atomic image prefix cannot be split across steps.
-        ("deepseek_v41", False, 7, True, False),
+        ("deepseek_v41", None, 7, True, False),
     ],
 )
 def test_vlm_prefill_resumable_rules(model_type, rope, prefix, embeds, resumable):
@@ -2861,7 +2868,8 @@ def test_long_vlm_prompt_yields_to_running_decode(monkeypatch, model_type, resum
     resumable path, so decode runs between its chunks. Without this, the
     one-call external loop holds the step until the whole prompt is done."""
     sched = _make_scheduler(chunked_prefill=False, step_size=4)
-    _resumable_vlm_model(sched.model, model_type=model_type)
+    # As at runtime after any text request (clear_vlm_position_state).
+    _resumable_vlm_model(sched.model, model_type=model_type, rope="cleared")
     monkeypatch.setattr(Scheduler, "_packed_prefill_ready", lambda self: False)
     monkeypatch.setattr(Scheduler, "_decode_contention", lambda self: True)
     monkeypatch.setattr(sched, "_prefill_step_size_for_progress", lambda *args: 4)
