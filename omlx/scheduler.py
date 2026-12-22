@@ -698,6 +698,10 @@ class _PrefillState:
     helper: HelperPrefill | None = None
     # The helper session that left this request to this Mac, to time it.
     alone: PrefillHelperSession | None = None
+    # VLM prompt embeddings and extra kwargs not yet prefilled, aligned with
+    # tokens_remaining (None for text prompts).
+    embeds: Any = None
+    vlm_extra: Any = None
 
 
 @dataclass
@@ -1907,6 +1911,29 @@ def _bind_prefill_prompt_ids(model: Any, request: Any) -> None:
         binder(model, getattr(request, "prompt_token_ids", None))
 
 
+def _capture_vlm_rope_deltas(model: Any, request: Any) -> None:
+    """Capture a VLM request's mRoPE rope_deltas for decode after its prefill.
+
+    Prefer _captured_rope_deltas from per-request extra_kwargs (set during
+    get_input_embeddings), since the global _rope_deltas may be stale when
+    explicit position_ids are used. Shared by the one-call and resumable
+    prefill exits.
+    """
+    if request.vlm_inputs_embeds is None:
+        return
+    extra = request.vlm_extra_kwargs or {}
+    captured = extra.get("_captured_rope_deltas")
+    if captured is not None:
+        if isinstance(captured, mx.array):
+            request.rope_deltas = float(captured.reshape(-1)[0].item())
+        elif hasattr(captured, "item"):
+            request.rope_deltas = float(captured.item())
+        else:
+            request.rope_deltas = float(captured)
+    elif hasattr(model, "get_last_rope_deltas"):
+        request.rope_deltas = model.get_last_rope_deltas()
+
+
 def _mark_text_positions(model: Any, request: Any, uid: int) -> None:
     """Hand a text-proven request's batch uid to the adapter after insert(); the
     prefill chunks ran under a temporary uid and only marked the request."""
@@ -2020,6 +2047,15 @@ _DECODE_STALL_TARGET_MS = 500.0
 _CONTENDED_PREFILL_CHUNK = 512
 _CONTENDED_CHUNK_FLOOR = 256  # below this, per-chunk overheads dominate
 _HELPER_FIRST_CHUNK_HALVINGS = 2
+# Model types whose VLM prompts may prefill across scheduler steps, like text
+# prompts. The external loop already feeds their embeddings in ordinary
+# chunks; resuming between steps only changes when those chunks run, so a
+# long image prompt no longer stalls every running decode until it finishes.
+# A model qualifies when it keeps no process-wide position state that another
+# request could replace between chunks (mRoPE ``_rope_deltas``) and needs no
+# atomic image prefix (``minimum_prefill_prefix``); _vlm_prefill_resumable
+# checks both again per request. DeepSeek V4.1 meets both.
+_RESUMABLE_VLM_PREFILL_MODEL_TYPES = frozenset({"deepseek_v41"})
 # A helper chunk is only taken once it has arrived; the timeout guards a take
 # that finds the frame queue empty after all.
 _HELPER_TAKE_TIMEOUT_S = 120.0
@@ -7284,14 +7320,17 @@ class Scheduler:
         request: "Request",
         tokens: list[int],
         existing_cache: "list[Any] | None",
+        vlm_embeds: "tuple[mx.array, dict[str, Any], int] | None" = None,
     ) -> _PrefillState:
-        """Initialise a _PrefillState for a non-VLM request.
+        """Initialise a _PrefillState for a text request, or for a VLM request
+        that _vlm_prefill_resumable accepted (``vlm_embeds`` as passed to
+        _do_external_prefill).
 
         Performs all once-per-request setup (cache creation, boundary config,
         token splitting) without running any model forward passes.
         """
         request.prefill_started_at = time.monotonic()
-        if hasattr(self.model, "clear_vlm_position_state"):
+        if vlm_embeds is None and hasattr(self.model, "clear_vlm_position_state"):
             self.model.clear_vlm_position_state()
             _seed_text_only_mrope_delta_for_cached_prefill(self.model, request)
 
@@ -7351,6 +7390,16 @@ class Scheduler:
             block_size=block_size,
             total_length=len(tokens),
         )
+        if vlm_embeds is not None:
+            # Same cached-prefix slicing as _do_external_prefill, on the
+            # engine stream for the same reason (#3305).
+            embeds, extra, start_offset = vlm_embeds
+            with mx.stream(self._stream):
+                embeds = embeds[:, start_offset:]
+                if start_offset > 0 and extra:
+                    extra = _advance_vlm_extra(extra, start_offset)
+            state.embeds = embeds
+            state.vlm_extra = extra
         state.tail_at, state.end_tail = self._prefill_tail_plan(
             request, base_size, len(tokens), boundary_enabled
         )
@@ -7358,6 +7407,30 @@ class Scheduler:
             request, base_size, len(tokens), boundary_enabled
         )
         return state
+
+    def _vlm_prefill_resumable(
+        self,
+        tokens: list[int],
+        vlm_embeds: "tuple[mx.array, dict[str, Any], int] | None",
+    ) -> bool:
+        """Whether this VLM prompt may prefill across steps (see
+        _RESUMABLE_VLM_PREFILL_MODEL_TYPES). False for text prompts."""
+        if vlm_embeds is None:
+            return False
+        if (
+            getattr(self.model, "model_type", None)
+            not in _RESUMABLE_VLM_PREFILL_MODEL_TYPES
+        ):
+            return False
+        language_model = getattr(self.model, "_language_model", None)
+        if language_model is not None and hasattr(language_model, "_rope_deltas"):
+            return False
+        prefix_hook = getattr(self.model, "minimum_prefill_prefix", None)
+        if callable(prefix_hook):
+            prefix = prefix_hook(tokens)
+            if isinstance(prefix, int) and prefix > 0:
+                return False
+        return True
 
     def _announce_first_prefill_chunk(self, tokens, base_size, boundary_enabled, block_size, embeds_array, cache=None) -> None:
         """Let gather-ahead models start on the first chunk before the loop reaches it (empty current chunk)."""
@@ -7710,7 +7783,7 @@ class Scheduler:
             if guarded:
                 Scheduler._clear_cache(self)
                 if state.helper is None:
-                    Scheduler._announce_first_prefill_chunk(self, state.tokens_remaining, state.base_size, state.boundary_enabled, state.block_size, None, state.cache)
+                    Scheduler._announce_first_prefill_chunk(self, state.tokens_remaining, state.base_size, state.boundary_enabled, state.block_size, getattr(state, "embeds", None), state.cache)
             # Known horizon: size the QSA indexer once instead of doubling
             # mid-prefill (see _reserve_qsa_index_capacity).
             self._reserve_qsa_index_capacity(
@@ -7749,7 +7822,7 @@ class Scheduler:
         # if even prefill_min_chunk_tokens would exceed the cap; #1405
         # cleanup paths in _schedule_waiting / _advance_chunked_prefills
         # convert that into a finish_reason="error" output for the client.
-        # Chunked prefill is text-only (VLM never builds _PrefillState).
+        # Qwen4 pricing is text-only; a resumable VLM prefill is DeepSeek V4.1.
         qwen4_accounting = Scheduler._qwen4_prefill_accounting_enabled(self)
         cache_tokens = state.base_size + state.tokens_processed
 
@@ -7985,11 +8058,13 @@ class Scheduler:
             Scheduler._next_prefill_chunk_len(self, state, n) if remaining > 0 else 0
         )
         helper_chunk = state.helper is not None and state.helper.chunk is not None
-        if engram_prefetch is not None and not helper_chunk:
+        vlm_chunk = getattr(state, "embeds", None) is not None
+        # Gather-ahead prefetch is text-only, as in _do_external_prefill.
+        if engram_prefetch is not None and not helper_chunk and not vlm_chunk:
             engram_prefetch(
                 state.tokens_remaining[:, :next_n], chunk, cache=state.cache
             )
-        if prefetch is not None and remaining > 0 and not helper_chunk:
+        if prefetch is not None and remaining > 0 and not helper_chunk and not vlm_chunk:
             prefetch(state.tokens_remaining[:, :next_n], chunk)
         # A chunked text prefill can yield to active decode between
         # forwards. Completion cleanup or the intervening decode batch may
@@ -7997,14 +8072,29 @@ class Scheduler:
         # request at the model-call boundary so the next scalar-cache chunk
         # continues from its absolute cache offset instead of restarting at
         # local position zero. A helper chunk does not call the adapter.
-        if not helper_chunk:
+        # A VLM chunk carries its own embeddings and keeps no such state
+        # (_vlm_prefill_resumable).
+        if not helper_chunk and not vlm_chunk:
             _bind_text_prefill_rope_delta(
                 self.model,
                 getattr(state.request, "rope_deltas", 0.0),
             )
-        state.request.text_positions_proven = True
+        if not vlm_chunk:
+            state.request.text_positions_proven = True
         prefill_model = getattr(self.model, "_omlx_prefill", self.model)
         chunk_kwargs = {}
+        if vlm_chunk:
+            embeds = state.embeds
+            if embeds.shape[1] > 0:
+                chunk_kwargs["inputs_embeds"] = embeds[:, :n]
+                if state.vlm_extra:
+                    chunk_kwargs["vlm_extra_kwargs"] = _slice_vlm_extra(
+                        state.vlm_extra, n
+                    )
+            # Keep embeddings aligned with tokens_remaining for the next chunk.
+            state.embeds = embeds[:, n:]
+            if state.vlm_extra:
+                state.vlm_extra = _advance_vlm_extra(state.vlm_extra, n)
         if self._supports_skip_lm_head():
             chunk_kwargs["skip_lm_head"] = True
         if _takes_next_prefill_tokens(prefill_model):
@@ -8167,6 +8257,8 @@ class Scheduler:
 
         Precondition: state.sampler, state.sm, state.per_row_lps are set.
         """
+        if getattr(state, "embeds", None) is not None:
+            _capture_vlm_rope_deltas(self.model, request)
         _start_request_stream(request, self.requests)
 
         # #2219: both chunked-completion paths (inline first chunk and
@@ -8367,7 +8459,11 @@ class Scheduler:
         _mtp_priming.activate_request(self.model, state.request.request_id)
         if state.tokens_remaining.shape[1] == 0:
             return []
-        if state.request.packed_prefill_excluded:
+        # Packed rows carry token ids only; a VLM row runs alone.
+        if (
+            state.request.packed_prefill_excluded
+            or getattr(state, "embeds", None) is not None
+        ):
             candidates = []
         companions = []
         for request in candidates:
@@ -8377,6 +8473,7 @@ class Scheduler:
             if (
                 companion is not None
                 and companion.helper is None
+                and getattr(companion, "embeds", None) is None
                 and companion.tokens_remaining.shape[1] > 0
                 and not request.packed_prefill_excluded
                 and request.request_id not in self._pending_abort_ids
@@ -15006,9 +15103,16 @@ class Scheduler:
                 # (own or another engine's) or an in-flight chunked prefill;
                 # the entry threshold then uses the contended cap so shorter
                 # prompts still interleave.
+                # A VLM prompt takes the resumable path only where
+                # _vlm_prefill_resumable allows it; others stay on the
+                # one-call external loop.
+                resumable_vlm = Scheduler._vlm_prefill_resumable(
+                    self, tokens_to_process, vlm_embeds
+                )
+                resumable = vlm_embeds is None or resumable_vlm
                 force_chunk = (
                     self._decode_fairness
-                    and vlm_embeds is None
+                    and resumable
                     and (self._decode_contention() or bool(self.prefilling))
                 )
                 chunk_threshold = (
@@ -15037,14 +15141,22 @@ class Scheduler:
                 )
                 if packed or (
                     (self.config.chunked_prefill or force_chunk)
-                    and vlm_embeds is None
+                    and resumable
                     and len(tokens_to_process) > chunk_threshold + 1
                 ):
                     sm = self._stop_sequences_for_insert(request)
                     per_row_lps = list(logits_processors) if logits_processors else []
-                    state = self._begin_prefill(
-                        request, tokens_to_process, cache_to_use
-                    )
+                    if resumable_vlm:
+                        state = self._begin_prefill(
+                            request,
+                            tokens_to_process,
+                            cache_to_use,
+                            vlm_embeds=vlm_embeds,
+                        )
+                    else:
+                        state = self._begin_prefill(
+                            request, tokens_to_process, cache_to_use
+                        )
                     state.sampler = sampler
                     state.sm = sm
                     state.per_row_lps = per_row_lps
@@ -15212,24 +15324,7 @@ class Scheduler:
                 cache_to_use = prefilled_cache
                 tokens_to_process = last_token
 
-            # Capture per-request mRoPE rope_deltas for decode.
-            # Prefer _captured_rope_deltas from per-request extra_kwargs
-            # (set during get_input_embeddings), since the global
-            # _rope_deltas may be stale when explicit position_ids are used.
-            if request.vlm_inputs_embeds is not None:
-                extra = request.vlm_extra_kwargs or {}
-                captured = extra.get("_captured_rope_deltas")
-                if captured is not None:
-                    if isinstance(captured, mx.array):
-                        request.rope_deltas = float(
-                            captured.reshape(-1)[0].item()
-                        )
-                    elif hasattr(captured, "item"):
-                        request.rope_deltas = float(captured.item())
-                    else:
-                        request.rope_deltas = float(captured)
-                elif hasattr(self.model, "get_last_rope_deltas"):
-                    request.rope_deltas = self.model.get_last_rope_deltas()
+            _capture_vlm_rope_deltas(self.model, request)
 
             # Build per-request state machine for stop tokens
             sm = self._stop_sequences_for_insert(request)

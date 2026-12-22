@@ -2803,3 +2803,156 @@ def test_a_guard_pause_before_the_generation_prompt_keeps_the_pack(monkeypatch):
     assert forwards == [[("a", 5), ("b", 5)]]
     assert scheduler._packed_prefill_disabled is None
     assert [state.tokens_processed for state in states] == [5, 5]
+
+
+# ---------------------------------------------------------------------------
+# Resumable VLM prefill (DeepSeek V4.1)
+# ---------------------------------------------------------------------------
+
+
+def _resumable_vlm_model(model, *, model_type="deepseek_v41", rope=False, prefix=0):
+    model.model_type = model_type
+    model._language_model = (
+        SimpleNamespace(_rope_deltas=None) if rope else SimpleNamespace()
+    )
+    model.minimum_prefill_prefix = lambda tokens: prefix
+    return model
+
+
+def _vlm_request(request_id: str, n_tokens: int, hidden: int = 2) -> Request:
+    req = _make_request(request_id, n_tokens=n_tokens)
+    req.vlm_inputs_embeds = mx.arange(n_tokens * hidden, dtype=mx.float32).reshape(
+        1, n_tokens, hidden
+    )
+    req.vlm_extra_kwargs = {}
+    return req
+
+
+@pytest.mark.parametrize(
+    "model_type, rope, prefix, embeds, resumable",
+    [
+        ("deepseek_v41", False, 0, True, True),
+        # Text prompts keep their own path.
+        ("deepseek_v41", False, 0, False, False),
+        # Other VLMs stay on the one-call loop.
+        ("qwen3_5", False, 0, True, False),
+        # Process-wide mRoPE state could be replaced between chunks.
+        ("deepseek_v41", True, 0, True, False),
+        # An atomic image prefix cannot be split across steps.
+        ("deepseek_v41", False, 7, True, False),
+    ],
+)
+def test_vlm_prefill_resumable_rules(model_type, rope, prefix, embeds, resumable):
+    sched = _make_scheduler(chunked_prefill=False)
+    _resumable_vlm_model(sched.model, model_type=model_type, rope=rope, prefix=prefix)
+    vlm_embeds = (mx.zeros((1, 9, 2)), {}, 0) if embeds else None
+    assert (
+        Scheduler._vlm_prefill_resumable(sched, list(range(9)), vlm_embeds)
+        is resumable
+    )
+
+
+@pytest.mark.parametrize(
+    "model_type, resumed",
+    [("deepseek_v41", True), ("qwen3_5", False)],
+)
+def test_long_vlm_prompt_yields_to_running_decode(monkeypatch, model_type, resumed):
+    """Under decode contention a long DeepSeek V4.1 image prompt goes to the
+    resumable path, so decode runs between its chunks. Without this, the
+    one-call external loop holds the step until the whole prompt is done."""
+    sched = _make_scheduler(chunked_prefill=False, step_size=4)
+    _resumable_vlm_model(sched.model, model_type=model_type)
+    monkeypatch.setattr(Scheduler, "_packed_prefill_ready", lambda self: False)
+    monkeypatch.setattr(Scheduler, "_decode_contention", lambda self: True)
+    monkeypatch.setattr(sched, "_prefill_step_size_for_progress", lambda *args: 4)
+    req = _vlm_request("image", n_tokens=12)
+    sched.add_request(req)
+    begun = {}
+
+    def begin(request, tokens, cache, vlm_embeds=None):
+        begun["vlm_embeds"] = vlm_embeds
+        return _make_prefill_state(sched, request, len(tokens) - 1)
+
+    aborted = _PrefillAbortedError([], 0)
+    with (
+        patch.object(sched, "_begin_prefill", side_effect=begin),
+        patch.object(sched, "_step_prefill_chunk", return_value=False) as step,
+        patch.object(sched, "_do_external_prefill", side_effect=aborted) as external,
+    ):
+        sched._schedule_waiting()
+    assert (req in sched.prefilling) is resumed
+    assert step.called is resumed
+    assert external.called is not resumed
+    if resumed:
+        embeds, extra, start = begun["vlm_embeds"]
+        assert embeds is req.vlm_inputs_embeds
+        assert start == 0
+
+
+def test_begin_prefill_slices_vlm_embeds_past_the_cached_prefix(monkeypatch):
+    sched = _make_scheduler(chunked_prefill=True)
+    _resumable_vlm_model(sched.model)
+    monkeypatch.setattr(scheduler_module, "make_prompt_cache", lambda model: [])
+    req = _vlm_request("image", n_tokens=10)
+    tokens = list(range(3, 10))
+    state = sched._begin_prefill(
+        req, tokens, None, vlm_embeds=(req.vlm_inputs_embeds, {}, 3)
+    )
+    assert state.embeds.shape == (1, 7, 2)
+    assert mx.array_equal(state.embeds, req.vlm_inputs_embeds[:, 3:]).item()
+    # A VLM prefill must not clear the adapter's VLM position state.
+    sched.model.clear_vlm_position_state.assert_not_called()
+
+
+def test_vlm_chunks_feed_embeddings_aligned_with_their_tokens(monkeypatch):
+    sched = _make_scheduler(chunked_prefill=True)
+    model = _resumable_vlm_model(sched.model)
+    calls = []
+
+    def prefill(input_ids, cache=None, next_prefill_tokens=0, **kwargs):
+        calls.append((input_ids.shape[1], kwargs.get("inputs_embeds")))
+
+    model._omlx_prefill = prefill
+    model.prefetch_engram = MagicMock()
+    model.prefetch_ple = MagicMock()
+    req = _vlm_request("image", n_tokens=7)
+    state = _make_prefill_state(sched, req, n_remaining=6)
+    state.embeds = req.vlm_inputs_embeds[:, :6]
+    state.vlm_extra = {}
+    monkeypatch.setattr(sched, "_dflash_prefill_capture", lambda *a, **k: None)
+    for n in (4, 2):
+        plan = scheduler_module._PrefillChunkPlan(
+            state=state,
+            tokens=n,
+            requested_step=4,
+            gathered_core=False,
+            qwen4_accounting=False,
+            throttled=False,
+            started=0.0,
+        )
+        Scheduler._forward_prefill_chunk(sched, plan)
+        state.tokens_processed += n
+    assert [n for n, _ in calls] == [4, 2]
+    assert mx.array_equal(calls[0][1], req.vlm_inputs_embeds[:, :4]).item()
+    assert mx.array_equal(calls[1][1], req.vlm_inputs_embeds[:, 4:6]).item()
+    assert state.embeds.shape[1] == 0
+    # Gather-ahead prefetch and text-position proof are text-only.
+    model.prefetch_engram.assert_not_called()
+    model.prefetch_ple.assert_not_called()
+    assert not getattr(req, "text_positions_proven", False)
+
+
+@pytest.mark.parametrize(
+    "head_vlm, companion_vlm, rows",
+    [(False, False, 2), (True, False, 1), (False, True, 1)],
+)
+def test_vlm_prefill_rows_are_never_packed(head_vlm, companion_vlm, rows):
+    scheduler = _make_packed_scheduler()
+    _, head = _stage_prefill(scheduler, "a", 7)
+    companion_request, companion = _stage_prefill(scheduler, "b", 7)
+    if head_vlm:
+        head.embeds = mx.zeros((1, 6, 1))
+    if companion_vlm:
+        companion.embeds = mx.zeros((1, 6, 1))
+    plans = scheduler._plan_prefill_rows(head, [companion_request])
+    assert len(plans) == rows
